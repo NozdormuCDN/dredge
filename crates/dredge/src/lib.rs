@@ -1,0 +1,20 @@
+#![forbid(unsafe_op_in_unsafe_fn)]
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
+pub mod api;
+pub mod common;
+pub mod compile;
+pub mod lit;
+pub mod nfa;
+pub mod rose;
+pub mod som;
+
+pub use api::{
+    Block, Compiler, Database, MatchEvent, ScanControl, ScanMode, ScanStatus, Scratch, Stream,
+    Streaming, Vectored,
+};
+pub use common::{
+    Arch, CompileError, DatabaseError, ExprExt, Expression, Pattern, PatternFlags, PatternId,
+    Platform, ScanError, SimdLevel, SomHorizon, SomMode, host_platform,
+};
+pub use som::SOM_PAST_HORIZON;

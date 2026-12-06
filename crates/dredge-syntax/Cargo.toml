@@ -1,0 +1,12 @@
+[package]
+name = "dredge-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+regex-syntax.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+winnow.workspace = true

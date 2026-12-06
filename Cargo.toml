@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dredge-simd",
+    "crates/dredge-syntax",
+    "crates/dredge",
+    "crates/dredge-chimera",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+
+[workspace.dependencies]
+bitflags = "2.6"
+bytemuck = { version = "1.21", features = ["derive"] }
+crc32fast = "1.4"
+fancy-regex = "0.21"
+fixedbitset = "0.5"
+indexmap = "2.7"
+memchr = "2.7"
+proptest = { version = "1.6", default-features = false, features = ["std"] }
+regex-automata = "0.4"
+regex-syntax = "0.8"
+rustc-hash = "2.1"
+smallvec = "1.13"
+thiserror = "2.0"
+winnow = "1.0"
+dredge-simd = { path = "crates/dredge-simd" }
+dredge-syntax = { path = "crates/dredge-syntax" }
+dredge = { path = "crates/dredge" }

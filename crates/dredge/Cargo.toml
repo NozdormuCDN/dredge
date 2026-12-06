@@ -1,0 +1,23 @@
+[package]
+name = "dredge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+bytemuck.workspace = true
+crc32fast.workspace = true
+fixedbitset.workspace = true
+indexmap.workspace = true
+memchr.workspace = true
+regex-syntax.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+dredge-simd.workspace = true
+dredge-syntax.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+regex-automata.workspace = true

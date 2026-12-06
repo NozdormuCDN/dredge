@@ -1,0 +1,9 @@
+[package]
+name = "dredge-simd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+memchr.workspace = true
