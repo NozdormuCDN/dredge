@@ -1,8 +1,10 @@
 use crate::common::{
-    AlignedSlab, BytecodeBuilder, CharReach, MmBitLayout, Offset, Platform, ReportId, SimdLevel,
+    AlignedSlab, BytecodeBuilder, CharReach, LiteralBackend, MmBitLayout, Offset, Platform,
+    ReportId, SimdLevel,
 };
 use crate::lit::confirm::{LiteralDef, canonical_lit_key};
 use crate::lit::fdr::{FdrHeader, compile_fdr, exec_fdr};
+use crate::lit::harry::{HarryHeader, compile_harry, exec_harry};
 use crate::lit::noodle::{NoodleHeader, compile_noodle, exec_noodle};
 use crate::lit::teddy::{
     TeddyFat512Header, TeddyFatHeader, TeddySlimHeader, compile_teddy_fat, compile_teddy_fat512,
@@ -20,6 +22,7 @@ pub enum HwlmEngineKind {
     TeddyFat = 3,
     Fdr = 4,
     TeddyFat512 = 5,
+    Harry = 6,
 }
 
 #[repr(C, align(32))]
@@ -102,18 +105,39 @@ pub fn compile_hwlm(
     let (accel1, accel1_offset) = build_lit_accel(&literals, accel1_groups);
     let (accel0, accel0_offset) = build_lit_accel(&literals, u64::MAX);
 
+    let backend = builder.literal_backend();
     let (kind, engine_offset) = if literals.len() == 1 {
         let off = compile_noodle(builder, &literals[0]);
         (HwlmEngineKind::Noodle, off.raw_offset())
+    } else if backend == LiteralBackend::Fdr {
+        let off = compile_fdr(builder, literals);
+        (HwlmEngineKind::Fdr, off.raw_offset())
+    } else if backend == LiteralBackend::Harry {
+        let off = compile_harry(builder, literals);
+        (HwlmEngineKind::Harry, off.raw_offset())
     } else if unique_cnt <= 32 && min_lit_len >= 2 {
         let off = compile_teddy_slim(builder, literals);
         (HwlmEngineKind::TeddySlim, off.raw_offset())
     } else if unique_cnt <= 96 && min_lit_len >= 2 && platform.simd_level >= SimdLevel::Avx2 {
         let off = compile_teddy_fat(builder, literals);
         (HwlmEngineKind::TeddyFat, off.raw_offset())
+    } else if backend == LiteralBackend::Legacy {
+        if unique_cnt <= 256 && min_lit_len >= 2 && platform.simd_level >= SimdLevel::Avx512Bw {
+            let off = compile_teddy_fat512(builder, literals);
+            (HwlmEngineKind::TeddyFat512, off.raw_offset())
+        } else {
+            let off = compile_fdr(builder, literals);
+            (HwlmEngineKind::Fdr, off.raw_offset())
+        }
+    } else if platform.simd_level >= SimdLevel::Avx512Vbmi && unique_cnt <= 1_400 {
+        let off = compile_harry(builder, literals);
+        (HwlmEngineKind::Harry, off.raw_offset())
     } else if unique_cnt <= 256 && min_lit_len >= 2 && platform.simd_level >= SimdLevel::Avx512Bw {
         let off = compile_teddy_fat512(builder, literals);
         (HwlmEngineKind::TeddyFat512, off.raw_offset())
+    } else if platform.simd_level >= SimdLevel::Avx2 && unique_cnt <= 220 {
+        let off = compile_harry(builder, literals);
+        (HwlmEngineKind::Harry, off.raw_offset())
     } else {
         let off = compile_fdr(builder, literals);
         (HwlmEngineKind::Fdr, off.raw_offset())
@@ -253,6 +277,22 @@ where
             } else {
                 exec_teddy_fat512(slab, hdr, history, buf, groups, &mut exhausted, level, on_hit)
             }
+        }
+        6 => {
+            let hdr = slab
+                .get_pod(Offset::<HarryHeader>::from_raw(table.engine_offset))
+                .unwrap();
+            exec_harry(
+                slab,
+                hdr,
+                history,
+                buf,
+                start_offset,
+                groups,
+                &mut exhausted,
+                level,
+                on_hit,
+            )
         }
         _ => unreachable!(),
     }

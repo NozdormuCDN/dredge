@@ -1,17 +1,75 @@
-use crate::common::{AlignedSlab, BytecodeBuilder, MmBitLayout, MmBitView, Offset, ReportId, SliceOffset};
+use crate::common::{
+    AlignedSlab, BytecodeBuilder, CharReach, MmBitLayout, MmBitView, Offset, ReportId, SimdLevel,
+    SliceOffset,
+};
 use bytemuck::{Pod, Zeroable};
+use dredge_simd::TruffleMask;
 use smallvec::SmallVec;
 
-#[repr(C)]
+#[repr(C, align(32))]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct SepEntry {
+    pub truffle: TruffleMask,
     pub min_offset: u64,
     pub max_offset: u64,
     pub report_id: ReportId,
     pub ekey: u32,
-    pub byte: u8,
-    pub caseless: u8,
-    pub pad: [u8; 6],
+    pub b0: u8,
+    pub b1: u8,
+    pub b2: u8,
+    pub byte_count: u8,
+    pub pad: [u8; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<SepEntry>() == 96);
+
+impl SepEntry {
+    pub fn from_single_byte(
+        byte: u8,
+        caseless: bool,
+        min_offset: u64,
+        max_offset: u64,
+        report_id: ReportId,
+        ekey: u32,
+    ) -> Self {
+        let reach = if caseless {
+            CharReach::from_byte_caseless(byte)
+        } else {
+            CharReach::from_byte(byte)
+        };
+        Self::from_reach(reach, min_offset, max_offset, report_id, ekey)
+    }
+
+    pub fn from_reach(
+        reach: CharReach,
+        min_offset: u64,
+        max_offset: u64,
+        report_id: ReportId,
+        ekey: u32,
+    ) -> Self {
+        let cnt = reach.count().min(255) as u8;
+        let mut iter = reach.iter();
+        let b0 = iter.next().unwrap_or(0);
+        let b1 = iter.next().unwrap_or(0);
+        let b2 = iter.next().unwrap_or(0);
+        let truffle = if cnt >= 4 {
+            TruffleMask::from_bits(&reach.0)
+        } else {
+            TruffleMask::zeroed()
+        };
+        Self {
+            truffle,
+            min_offset,
+            max_offset,
+            report_id,
+            ekey,
+            b0,
+            b1,
+            b2,
+            byte_count: cnt,
+            pad: [0; 4],
+        }
+    }
 }
 
 #[repr(C)]
@@ -34,6 +92,7 @@ pub fn collect_sep_hits(
     base_offset: u64,
     buf: &[u8],
     exhausted: Option<(MmBitLayout, &[u8])>,
+    level: SimdLevel,
     out: &mut SmallVec<[(usize, ReportId); 16]>,
 ) {
     out.clear();
@@ -45,6 +104,9 @@ pub fn collect_sep_hits(
     let chunk_end_abs = base_offset + (buf.len() as u64);
 
     for entry in entries {
+        if entry.byte_count == 0 {
+            continue;
+        }
         if entry.ekey != u32::MAX
             && let Some(ev) = ex_view
             && ev.contains(entry.ekey)
@@ -63,14 +125,11 @@ pub fn collect_sep_hits(
             continue;
         }
         let search_slice = &buf[start_rel..end_rel];
-        let found = if entry.caseless != 0 && entry.byte.is_ascii_alphabetic() {
-            memchr::memchr2(
-                entry.byte.to_ascii_lowercase(),
-                entry.byte.to_ascii_uppercase(),
-                search_slice,
-            )
-        } else {
-            memchr::memchr(entry.byte, search_slice)
+        let found = match entry.byte_count {
+            1 => memchr::memchr(entry.b0, search_slice),
+            2 => memchr::memchr2(entry.b0, entry.b1, search_slice),
+            3 => memchr::memchr3(entry.b0, entry.b1, entry.b2, search_slice),
+            _ => entry.truffle.find(search_slice, level),
         };
         if let Some(rel) = found {
             out.push((start_rel + rel, entry.report_id));

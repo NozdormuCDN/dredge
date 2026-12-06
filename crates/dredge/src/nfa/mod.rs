@@ -1,17 +1,25 @@
 pub mod accel;
+pub mod hyperflex;
 pub mod lbr;
 pub mod limex;
 pub mod mcclellan;
 pub mod sheng;
 
-use crate::common::{AlignedSlab, BytecodeBuilder, CharReach, Offset, ReportId, SimdLevel};
+use crate::common::{
+    AlignedSlab, AutomatonBackend, BytecodeBuilder, CharReach, Offset, ReportId, SimdLevel,
+};
 use crate::compile::{NG_NUM_SPECIALS, NG_START, NG_START_DS, NgGraph};
+use crate::nfa::hyperflex::{
+    HyperflexHeader, check_hyperflex_accepts_at_end, exec_hyperflex,
+    try_compile_hyperflex_from_raw,
+};
 use crate::nfa::limex::{
-    LazyDfaCache, LimExHeader, check_limex_accepts_at_end, compile_limex, exec_lazy_dfa_block,
-    exec_limex,
+    LazyDfaCache, LimExHeader, check_limex_accepts_at_end, compile_limex, exec_lazy_dfa_slice,
+    exec_lazy_dfa_stream, exec_limex,
 };
 use crate::nfa::mcclellan::{
-    McClellanHeader, compile_mcclellan_from_raw, determinize_ng, exec_mcclellan,
+    McClellanHeader, compile_mcclellan_from_raw, determinize_ng, determinize_ng_minimized,
+    exec_mcclellan,
 };
 use crate::nfa::sheng::{
     SHENG16_ACCEPT_FLAG, SHENG16_STATE_MASK, SHENG64_ACCEPT_FLAG, SHENG64_STATE_MASK,
@@ -25,6 +33,7 @@ pub const AUTO_SHENG: u8 = 1;
 pub const AUTO_MCCLELLAN: u8 = 2;
 pub const AUTO_LIMEX: u8 = 3;
 pub const AUTO_SHENG64: u8 = 4;
+pub const AUTO_HYPERFLEX: u8 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -37,6 +46,21 @@ pub struct AutomatonHeader {
     pub scratch_bytes: u16,
     pub eod_tail_len: u16,
     pub engine_offset: u32,
+    pub single_rep_plus1: u32,
+}
+
+pub(crate) fn find_single_report_plus1(ng: &NgGraph) -> u32 {
+    let mut found: Option<ReportId> = None;
+    for v in &ng.vertices {
+        for &r in v.accept_reports.iter().chain(v.eod_reports.iter()) {
+            match found {
+                None => found = Some(r),
+                Some(prev) if prev == r => {}
+                Some(_) => return 0,
+            }
+        }
+    }
+    found.map_or(0, |r| r.0.saturating_add(1))
 }
 
 pub(crate) fn find_unanchored_eod_tail_len(ng: &NgGraph) -> u16 {
@@ -141,7 +165,7 @@ pub(crate) fn find_eod_free_required_accept_byte(ng: &NgGraph) -> (u8, u8, u8) {
 }
 
 pub fn compile_automaton(builder: &mut BytecodeBuilder, ng: &NgGraph) -> Offset<AutomatonHeader> {
-    compile_automaton_inner(builder, ng, 2048, 16)
+    compile_automaton_inner(builder, ng, 2048, 16, false)
 }
 
 pub fn compile_automaton_with_limit(
@@ -149,7 +173,7 @@ pub fn compile_automaton_with_limit(
     ng: &NgGraph,
     max_states: usize,
 ) -> Offset<AutomatonHeader> {
-    compile_automaton_inner(builder, ng, max_states, 32)
+    compile_automaton_inner(builder, ng, max_states, 32, false)
 }
 
 pub fn compile_automaton_fast_scan(
@@ -157,7 +181,14 @@ pub fn compile_automaton_fast_scan(
     ng: &NgGraph,
     max_states: usize,
 ) -> Offset<AutomatonHeader> {
-    compile_automaton_inner(builder, ng, max_states, 64)
+    compile_automaton_inner(builder, ng, max_states, 64, true)
+}
+
+pub fn compile_automaton_root(
+    builder: &mut BytecodeBuilder,
+    ng: &NgGraph,
+) -> Offset<AutomatonHeader> {
+    compile_automaton_inner(builder, ng, 4096, 64, true)
 }
 
 fn compile_automaton_inner(
@@ -165,10 +196,46 @@ fn compile_automaton_inner(
     ng: &NgGraph,
     max_states: usize,
     sheng64_limit: usize,
+    allow_direct: bool,
 ) -> Offset<AutomatonHeader> {
     let (has_req_byte, req_byte, req_caseless) = find_eod_free_required_accept_byte(ng);
     let eod_tail_len = find_unanchored_eod_tail_len(ng);
-    if let Some(raw) = determinize_ng(ng, max_states) {
+    let single_rep_plus1 = find_single_report_plus1(ng);
+    let auto_backend = builder.automaton_backend();
+
+    if auto_backend != AutomatonBackend::Legacy {
+        let det_limit = max_states.max(4096);
+        if let Some(raw) = determinize_ng_minimized(ng, det_limit) {
+            let force_hf = auto_backend == AutomatonBackend::Hyperflex;
+            if let Some(off) =
+                try_compile_hyperflex_from_raw(builder, &raw, allow_direct, force_hf)
+            {
+                return builder.push_pod(&AutomatonHeader {
+                    kind: AUTO_HYPERFLEX,
+                    has_req_byte,
+                    req_byte,
+                    req_caseless,
+                    state_bytes: 2,
+                    scratch_bytes: 0,
+                    eod_tail_len,
+                    engine_offset: off.raw_offset(),
+                    single_rep_plus1,
+                });
+            }
+            let off = compile_mcclellan_from_raw(builder, &raw);
+            return builder.push_pod(&AutomatonHeader {
+                kind: AUTO_MCCLELLAN,
+                has_req_byte,
+                req_byte,
+                req_caseless,
+                state_bytes: 2,
+                scratch_bytes: 0,
+                eod_tail_len,
+                engine_offset: off.raw_offset(),
+                single_rep_plus1,
+            });
+        }
+    } else if let Some(raw) = determinize_ng(ng, max_states) {
         if raw.transitions.len() <= 16 {
             let off = compile_sheng_from_raw(builder, &raw);
             return builder.push_pod(&AutomatonHeader {
@@ -180,6 +247,7 @@ fn compile_automaton_inner(
                 scratch_bytes: 0,
                 eod_tail_len,
                 engine_offset: off.raw_offset(),
+                single_rep_plus1,
             });
         }
         if sheng64_limit > 16
@@ -196,6 +264,7 @@ fn compile_automaton_inner(
                 scratch_bytes: 0,
                 eod_tail_len,
                 engine_offset: off.raw_offset(),
+                single_rep_plus1,
             });
         }
         let off = compile_mcclellan_from_raw(builder, &raw);
@@ -208,21 +277,22 @@ fn compile_automaton_inner(
             scratch_bytes: 0,
             eod_tail_len,
             engine_offset: off.raw_offset(),
+            single_rep_plus1,
         });
     }
 
     let off = compile_limex(builder, ng);
-    let vcount = ng.vertices.len().saturating_sub(4);
-    let words = vcount.max(1).div_ceil(64) as u32;
+    let hdr_wc = builder.read_pod(off).word_count;
     builder.push_pod(&AutomatonHeader {
         kind: AUTO_LIMEX,
         has_req_byte,
         req_byte,
         req_caseless,
-        state_bytes: words * 16,
-        scratch_bytes: (words * 24) as u16,
+        state_bytes: hdr_wc * 16,
+        scratch_bytes: (hdr_wc * 24) as u16,
         eod_tail_len,
         engine_offset: off.raw_offset(),
+        single_rep_plus1,
     })
 }
 
@@ -237,35 +307,104 @@ pub fn exec_automaton_block<F>(
 where
     F: FnMut(ReportId, usize) -> bool,
 {
-    if auto.has_req_byte != 0
+    exec_automaton_slice_cached(slab, auto, lazy_cache, buf, true, true, level, on_report)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exec_automaton_slice_cached<F>(
+    slab: &AlignedSlab,
+    auto: &AutomatonHeader,
+    lazy_cache: &mut LazyDfaCache,
+    buf: &[u8],
+    anchored_at_zero: bool,
+    is_eod: bool,
+    level: SimdLevel,
+    on_report: &mut F,
+) -> bool
+where
+    F: FnMut(ReportId, usize) -> bool,
+{
+    if is_eod
+        && auto.has_req_byte != 0
         && vermicelli_find_byte(buf, auto.req_byte, auto.req_caseless != 0, level).is_none()
     {
         return true;
     }
+    let mut base_skip = 0usize;
+    let mut run_buf = buf;
+    let mut start_anch = anchored_at_zero;
+    if auto.eod_tail_len > 0 {
+        let d = auto.eod_tail_len as usize;
+        if !is_eod && buf.is_empty() {
+            return true;
+        }
+        if buf.len() >= d {
+            start_anch = false;
+            base_skip = buf.len() - d;
+            run_buf = &buf[base_skip..];
+        }
+    }
+    let mut adj_report = |rep_id: ReportId, rel_end: usize| on_report(rep_id, base_skip + rel_end);
     match auto.kind {
         AUTO_SHENG => {
             let hdr = slab
                 .get_pod(Offset::<ShengHeader>::from_raw(auto.engine_offset))
                 .unwrap();
-            exec_sheng(slab, hdr, hdr.anchored_start, buf, true, level, on_report).1
+            let s = if start_anch {
+                hdr.anchored_start
+            } else {
+                hdr.unanchored_start
+            };
+            exec_sheng(slab, hdr, s, run_buf, is_eod, level, &mut adj_report).1
         }
         AUTO_SHENG64 => {
             let hdr = slab
                 .get_pod(Offset::<Sheng64Header>::from_raw(auto.engine_offset))
                 .unwrap();
-            exec_sheng64(slab, hdr, hdr.anchored_start, buf, true, level, on_report).1
+            let s = if start_anch {
+                hdr.anchored_start
+            } else {
+                hdr.unanchored_start
+            };
+            exec_sheng64(slab, hdr, s, run_buf, is_eod, level, &mut adj_report).1
         }
         AUTO_MCCLELLAN => {
             let hdr = slab
                 .get_pod(Offset::<McClellanHeader>::from_raw(auto.engine_offset))
                 .unwrap();
-            exec_mcclellan(slab, hdr, hdr.anchored_start, buf, true, level, on_report).1
+            let s = if start_anch {
+                hdr.anchored_start
+            } else {
+                hdr.unanchored_start
+            };
+            exec_mcclellan(slab, hdr, s, run_buf, is_eod, level, &mut adj_report).1
+        }
+        AUTO_HYPERFLEX => {
+            let hdr = slab
+                .get_pod(Offset::<HyperflexHeader>::from_raw(auto.engine_offset))
+                .unwrap();
+            let s = if start_anch {
+                hdr.anchored_start
+            } else {
+                hdr.unanchored_start
+            };
+            exec_hyperflex(slab, hdr, s, run_buf, is_eod, level, &mut adj_report).1
         }
         AUTO_LIMEX => {
             let hdr = slab
                 .get_pod(Offset::<LimExHeader>::from_raw(auto.engine_offset))
                 .unwrap();
-            exec_lazy_dfa_block(slab, hdr, auto.engine_offset, lazy_cache, buf, level, on_report)
+            exec_lazy_dfa_slice(
+                slab,
+                hdr,
+                auto.engine_offset,
+                lazy_cache,
+                run_buf,
+                start_anch,
+                is_eod,
+                level,
+                &mut adj_report,
+            )
         }
         _ => unreachable!(),
     }
@@ -303,6 +442,17 @@ pub fn init_automaton_state(
         AUTO_MCCLELLAN => {
             let hdr = slab
                 .get_pod(Offset::<McClellanHeader>::from_raw(auto.engine_offset))
+                .unwrap();
+            let s = if anchored_at_zero {
+                hdr.anchored_start
+            } else {
+                hdr.unanchored_start
+            };
+            state_buf[..2].copy_from_slice(&s.to_le_bytes());
+        }
+        AUTO_HYPERFLEX => {
+            let hdr = slab
+                .get_pod(Offset::<HyperflexHeader>::from_raw(auto.engine_offset))
                 .unwrap();
             let s = if anchored_at_zero {
                 hdr.anchored_start
@@ -391,6 +541,16 @@ where
             state_buf[..2].copy_from_slice(&next_s.to_le_bytes());
             ok
         }
+        AUTO_HYPERFLEX => {
+            let hdr = slab
+                .get_pod(Offset::<HyperflexHeader>::from_raw(auto.engine_offset))
+                .unwrap();
+            let cur = u16::from_le_bytes(state_buf[..2].try_into().unwrap());
+            let (next_s, ok) =
+                exec_hyperflex(slab, hdr, cur, run_buf, is_eod, level, &mut adj_report);
+            state_buf[..2].copy_from_slice(&next_s.to_le_bytes());
+            ok
+        }
         AUTO_LIMEX => {
             let hdr = slab
                 .get_pod(Offset::<LimExHeader>::from_raw(auto.engine_offset))
@@ -420,6 +580,71 @@ where
         }
         _ => unreachable!(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exec_automaton_cached<F>(
+    slab: &AlignedSlab,
+    auto: &AutomatonHeader,
+    lazy_cache: &mut LazyDfaCache,
+    state_buf: &mut [u8],
+    scratch_buf: &mut [u8],
+    buf: &[u8],
+    is_eod: bool,
+    level: SimdLevel,
+    on_report: &mut F,
+) -> bool
+where
+    F: FnMut(ReportId, usize) -> bool,
+{
+    if auto.kind != AUTO_LIMEX {
+        return exec_automaton(slab, auto, state_buf, scratch_buf, buf, is_eod, level, on_report);
+    }
+    if is_eod
+        && auto.has_req_byte != 0
+        && vermicelli_find_byte(buf, auto.req_byte, auto.req_caseless != 0, level).is_none()
+    {
+        return true;
+    }
+    let mut base_skip = 0usize;
+    let mut run_buf = buf;
+    if auto.eod_tail_len > 0 {
+        let d = auto.eod_tail_len as usize;
+        if !is_eod && buf.is_empty() {
+            return true;
+        }
+        if buf.len() >= d {
+            init_automaton_state(slab, auto, false, state_buf);
+            base_skip = buf.len() - d;
+            run_buf = &buf[base_skip..];
+        }
+    }
+    let mut adj_report = |rep_id: ReportId, rel_end: usize| on_report(rep_id, base_skip + rel_end);
+    let hdr = slab
+        .get_pod(Offset::<LimExHeader>::from_raw(auto.engine_offset))
+        .unwrap();
+    let wc = hdr.word_count as usize;
+    let cand_bytes = wc * 8;
+    let (cand_slice, prev_entered_slice) = state_buf[..cand_bytes * 2].split_at_mut(cand_bytes);
+    let candidates: &mut [u64] = bytemuck::cast_slice_mut(cand_slice);
+    let prev_entered: &mut [u64] = bytemuck::cast_slice_mut(prev_entered_slice);
+    let (next_bytes, entered_bytes) = scratch_buf[..cand_bytes * 2].split_at_mut(cand_bytes);
+    let scratch_next: &mut [u64] = bytemuck::cast_slice_mut(next_bytes);
+    let scratch_entered: &mut [u64] = bytemuck::cast_slice_mut(entered_bytes);
+    exec_lazy_dfa_stream(
+        slab,
+        hdr,
+        auto.engine_offset,
+        lazy_cache,
+        candidates,
+        prev_entered,
+        scratch_next,
+        scratch_entered,
+        run_buf,
+        is_eod,
+        level,
+        &mut adj_report,
+    )
 }
 
 #[inline]
@@ -457,6 +682,12 @@ where
                 .get_pod(Offset::<McClellanHeader>::from_raw(auto.engine_offset))
                 .unwrap();
             exec_mcclellan(slab, hdr, hdr.anchored_start, buf, true, level, on_report).1
+        }
+        AUTO_HYPERFLEX => {
+            let hdr = slab
+                .get_pod(Offset::<HyperflexHeader>::from_raw(auto.engine_offset))
+                .unwrap();
+            exec_hyperflex(slab, hdr, hdr.anchored_start, buf, true, level, on_report).1
         }
         AUTO_LIMEX => {
             let hdr = slab
@@ -637,6 +868,12 @@ pub fn check_dfa_accepts_at_end(
                 pos += 1;
             }
             s >= accept_min
+        }
+        AUTO_HYPERFLEX => {
+            let hdr = slab
+                .get_pod(Offset::<HyperflexHeader>::from_raw(auto.engine_offset))
+                .unwrap();
+            check_hyperflex_accepts_at_end(slab, hdr, window, anchored_at_zero, level)
         }
         AUTO_LIMEX => {
             let hdr = slab

@@ -73,6 +73,15 @@ pub struct ExtractedLbrSpec {
 }
 
 pub fn extract_const_lit_set(hir: &Hir, caseless_mode: bool) -> Option<Vec<Vec<u8>>> {
+    extract_const_lit_set_with_limit(hir, caseless_mode, MAX_LIT_SET_BRANCHES)
+}
+
+pub fn extract_const_lit_set_with_limit(
+    hir: &Hir,
+    caseless_mode: bool,
+    max_branches: usize,
+) -> Option<Vec<Vec<u8>>> {
+    const MAX_TOTAL_LIT_BYTES: usize = 32_768;
     match hir.kind() {
         HirKind::Literal(lit) => {
             if lit.0.is_empty() {
@@ -92,7 +101,7 @@ pub fn extract_const_lit_set(hir: &Hir, caseless_mode: bool) -> Option<Vec<Vec<u
                     };
                     if !choices.contains(&norm) {
                         choices.push(norm);
-                        if choices.len() > MAX_LIT_SET_BRANCHES {
+                        if choices.len() > max_branches {
                             return None;
                         }
                     }
@@ -118,13 +127,18 @@ pub fn extract_const_lit_set(hir: &Hir, caseless_mode: bool) -> Option<Vec<Vec<u
         }
         HirKind::Alternation(branches) => {
             let mut out = Vec::new();
+            let mut total_bytes = 0usize;
             for br in branches {
-                let sub = extract_const_lit_set(br, caseless_mode)?;
-                if out.len() + sub.len() > MAX_LIT_SET_BRANCHES {
+                let sub = extract_const_lit_set_with_limit(br, caseless_mode, max_branches)?;
+                if out.len() + sub.len() > max_branches {
                     return None;
                 }
                 for item in sub {
                     if !out.contains(&item) {
+                        total_bytes += item.len();
+                        if total_bytes > MAX_TOTAL_LIT_BYTES {
+                            return None;
+                        }
                         out.push(item);
                     }
                 }
@@ -134,17 +148,22 @@ pub fn extract_const_lit_set(hir: &Hir, caseless_mode: bool) -> Option<Vec<Vec<u
         HirKind::Concat(subs) => {
             let mut acc: Vec<Vec<u8>> = vec![Vec::new()];
             for s in subs {
-                let part = extract_const_lit_set(s, caseless_mode)?;
-                if acc.len().saturating_mul(part.len()) > MAX_LIT_SET_BRANCHES {
+                let part = extract_const_lit_set_with_limit(s, caseless_mode, max_branches)?;
+                if acc.len().saturating_mul(part.len()) > max_branches {
                     return None;
                 }
                 let mut next = Vec::with_capacity(acc.len() * part.len());
+                let mut total_bytes = 0usize;
                 for prefix in &acc {
                     for suffix in &part {
                         let mut combined = Vec::with_capacity(prefix.len() + suffix.len());
                         combined.extend_from_slice(prefix);
                         combined.extend_from_slice(suffix);
                         if !next.contains(&combined) {
+                            total_bytes += combined.len();
+                            if total_bytes > MAX_TOTAL_LIT_BYTES {
+                                return None;
+                            }
                             next.push(combined);
                         }
                     }
@@ -154,11 +173,13 @@ pub fn extract_const_lit_set(hir: &Hir, caseless_mode: bool) -> Option<Vec<Vec<u
             acc.retain(|v| !v.is_empty());
             (!acc.is_empty()).then_some(acc)
         }
-        HirKind::Capture(cap) => extract_const_lit_set(&cap.sub, caseless_mode),
+        HirKind::Capture(cap) => {
+            extract_const_lit_set_with_limit(&cap.sub, caseless_mode, max_branches)
+        }
         HirKind::Repetition(rep)
             if rep.min >= 1 && rep.max == Some(rep.min) && rep.min <= 64 =>
         {
-            let sub = extract_const_lit_set(&rep.sub, caseless_mode)?;
+            let sub = extract_const_lit_set_with_limit(&rep.sub, caseless_mode, max_branches)?;
             if sub.len() == 1 {
                 let mut out = Vec::with_capacity(sub[0].len() * (rep.min as usize));
                 for _ in 0..rep.min {
@@ -168,7 +189,7 @@ pub fn extract_const_lit_set(hir: &Hir, caseless_mode: bool) -> Option<Vec<Vec<u
             } else {
                 let mut acc: Vec<Vec<u8>> = vec![Vec::new()];
                 for _ in 0..rep.min {
-                    if acc.len().saturating_mul(sub.len()) > MAX_LIT_SET_BRANCHES {
+                    if acc.len().saturating_mul(sub.len()) > max_branches {
                         return None;
                     }
                     let mut next = Vec::with_capacity(acc.len() * sub.len());
@@ -233,13 +254,23 @@ pub fn coalesce_lit_prefix(
     start: usize,
     caseless_mode: bool,
 ) -> Option<(Vec<Vec<u8>>, usize)> {
+    coalesce_lit_prefix_with_limit(subs, start, caseless_mode, MAX_LIT_SET_BRANCHES)
+}
+
+pub fn coalesce_lit_prefix_with_limit(
+    subs: &[Hir],
+    start: usize,
+    caseless_mode: bool,
+    max_branches: usize,
+) -> Option<(Vec<Vec<u8>>, usize)> {
     let mut acc: Vec<Vec<u8>> = vec![Vec::new()];
     let mut cursor = start;
     while cursor < subs.len() {
-        let Some(part) = extract_const_lit_set(&subs[cursor], caseless_mode) else {
+        let Some(part) = extract_const_lit_set_with_limit(&subs[cursor], caseless_mode, max_branches)
+        else {
             break;
         };
-        if acc.len().saturating_mul(part.len()) > MAX_LIT_SET_BRANCHES {
+        if acc.len().saturating_mul(part.len()) > max_branches {
             break;
         }
         let mut next = Vec::with_capacity(acc.len() * part.len());

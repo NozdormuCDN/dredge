@@ -14,7 +14,8 @@ pub use api::{
     Streaming, Vectored,
 };
 pub use common::{
-    Arch, CompileError, DatabaseError, ExprExt, Expression, Pattern, PatternFlags, PatternId,
-    Platform, ScanError, SimdLevel, SomHorizon, SomMode, host_platform,
+    Arch, AutomatonBackend, CompileError, DatabaseError, ExprExt, Expression, LiteralBackend,
+    Pattern, PatternFlags, PatternId, Platform, ScanError, SimdLevel, SomHorizon, SomMode,
+    host_platform,
 };
 pub use som::SOM_PAST_HORIZON;

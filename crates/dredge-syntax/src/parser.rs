@@ -30,6 +30,43 @@ pub struct ParsedRegex {
     pub extracted: ExtractedLiterals,
 }
 
+fn try_unwrap_full_caseless_group(expr: &str) -> Option<&str> {
+    let inner = expr.strip_prefix("(?i:")?.strip_suffix(')')?;
+    if inner.contains("-i") || inner.contains("(?^") {
+        return None;
+    }
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 1i32;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+        } else {
+            match b {
+                b'[' => in_class = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (depth == 1 && !in_class).then_some(inner)
+}
+
 fn strip_control_verbs(mut expr: &str, mut flags: PatternFlags) -> (&str, PatternFlags) {
     loop {
         if let Some(rest) = expr.strip_prefix("(*UTF8)") {
@@ -41,6 +78,15 @@ fn strip_control_verbs(mut expr: &str, mut flags: PatternFlags) -> (&str, Patter
         } else if let Some(rest) = expr.strip_prefix("(*UCP)") {
             flags |= PatternFlags::UTF8 | PatternFlags::UCP;
             expr = rest;
+        } else if let Some(rest) = expr.strip_prefix("(?i)")
+            && !rest.contains("-i")
+            && !rest.contains("(?^")
+        {
+            flags |= PatternFlags::CASELESS;
+            expr = rest;
+        } else if let Some(inner) = try_unwrap_full_caseless_group(expr) {
+            flags |= PatternFlags::CASELESS;
+            expr = inner;
         } else {
             break;
         }
@@ -74,7 +120,39 @@ fn push_hex_byte(out: &mut String, byte: u8) {
     let _ = write!(out, "\\x{byte:02x}");
 }
 
+fn try_parse_braced_hex(bytes: &[u8]) -> Option<(u32, usize)> {
+    // `bytes` starts right after `\x`, i.e., `bytes[0] == b'{'`
+    if bytes.first().copied() != Some(b'{') {
+        return None;
+    }
+    let mut j = 1usize;
+    let mut val = 0u32;
+    let mut digits = 0usize;
+    while j < bytes.len() && bytes[j] != b'}' {
+        let d = match bytes[j] {
+            b'0'..=b'9' => (bytes[j] - b'0') as u32,
+            b'a'..=b'f' => (bytes[j] - b'a' + 10) as u32,
+            b'A'..=b'F' => (bytes[j] - b'A' + 10) as u32,
+            _ => return None,
+        };
+        digits += 1;
+        if digits > 6 {
+            return None;
+        }
+        val = (val << 4) | d;
+        j += 1;
+    }
+    if digits == 0 || j >= bytes.len() || bytes[j] != b'}' {
+        return None;
+    }
+    Some((val, j + 1))
+}
+
 pub fn normalize_pcre_escapes(expr: &str, multiline: bool) -> String {
+    normalize_pcre_escapes_with_mode(expr, multiline, false)
+}
+
+pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: bool) -> String {
     let bytes = expr.as_bytes();
     let mut out = String::with_capacity(expr.len() + 16);
     let mut i = 0usize;
@@ -169,8 +247,21 @@ pub fn normalize_pcre_escapes(expr: &str, multiline: bool) -> String {
                         out.push(next as char);
                         i += 2;
                     }
+                    b'x' => {
+                        if let Some((val, brace_len)) = try_parse_braced_hex(&bytes[i + 2..]) {
+                            if !utf8_mode && val <= 0xFF {
+                                push_hex_byte(&mut out, val as u8);
+                            } else {
+                                out.push_str(&expr[i..i + 2 + brace_len]);
+                            }
+                            i += 2 + brace_len;
+                        } else {
+                            out.push_str("\\x");
+                            i += 2;
+                        }
+                    }
                     b'a' | b'd' | b'D' | b'f' | b'n' | b'p' | b'P' | b'r' | b's' | b'S'
-                    | b't' | b'u' | b'U' | b'w' | b'W' | b'x' => {
+                    | b't' | b'u' | b'U' | b'w' | b'W' => {
                         out.push('\\');
                         out.push(next as char);
                         i += 2;
@@ -238,8 +329,21 @@ pub fn normalize_pcre_escapes(expr: &str, multiline: bool) -> String {
                     out.push(next as char);
                     i += 2;
                 }
+                b'x' => {
+                    if let Some((val, brace_len)) = try_parse_braced_hex(&bytes[i + 2..]) {
+                        if !utf8_mode && val <= 0xFF {
+                            push_hex_byte(&mut out, val as u8);
+                        } else {
+                            out.push_str(&expr[i..i + 2 + brace_len]);
+                        }
+                        i += 2 + brace_len;
+                    } else {
+                        out.push_str("\\x");
+                        i += 2;
+                    }
+                }
                 b'a' | b'b' | b'B' | b'd' | b'D' | b'f' | b'g' | b'G' | b'k' | b'n' | b'o'
-                | b'p' | b'P' | b'r' | b's' | b'S' | b't' | b'u' | b'U' | b'w' | b'W' | b'x'
+                | b'p' | b'P' | b'r' | b's' | b'S' | b't' | b'u' | b'U' | b'w' | b'W'
                 | b'X' | b'z' | b'A' | b'1'..=b'9' => {
                     out.push('\\');
                     out.push(next as char);
@@ -483,11 +587,10 @@ pub fn parse_regex_pattern(
     flags: PatternFlags,
 ) -> Result<ParsedRegex, SyntaxParseError> {
     let (stripped, effective_flags) = strip_control_verbs(raw_expr, flags);
-    let multiline = effective_flags.contains(PatternFlags::MULTILINE);
-    let normalized = normalize_pcre_escapes(stripped, multiline);
-
     let ucp = effective_flags.contains(PatternFlags::UCP);
     let utf8 = effective_flags.contains(PatternFlags::UTF8) || ucp;
+    let multiline = effective_flags.contains(PatternFlags::MULTILINE);
+    let normalized = normalize_pcre_escapes_with_mode(stripped, multiline, utf8);
     let prefilter = effective_flags.contains(PatternFlags::PREFILTER);
 
     let mut pb = ParserBuilder::new();

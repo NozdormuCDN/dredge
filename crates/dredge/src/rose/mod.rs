@@ -11,15 +11,19 @@ use crate::compile::{
 };
 use crate::lit::confirm::fold_ascii_upper;
 use crate::lit::{HwlmTable, LiteralDef, SepEntry, SepHeader, compile_hwlm, compile_sep};
-use crate::nfa::lbr::{LbrChainHeader, LbrGapSpec, make_gap_spec_packed, try_extract_lbr_chain};
+use crate::nfa::lbr::{
+    LbrChainHeader, LbrGapSpec, extract_single_byte_reach, make_gap_spec_packed,
+    try_extract_lbr_chain,
+};
 use crate::nfa::mcclellan::determinize_ng;
 use crate::nfa::{AutomatonHeader, compile_automaton, compile_automaton_with_limit};
 use crate::som::{SomAutomatonHeader, compile_som_automaton};
 use bytemuck::{Pod, Zeroable};
 use decompose::{
-    SuffixExtracted, expand_small_hir_alternations, normalize_hir_for_rose, pack_anchored_dfas,
-    pack_outfix_dfas, score_lit_set, try_extract_anchored_char_run, try_extract_leftfix_trigger,
-    try_extract_lit_suffix, try_extract_lookaround_lit,
+    SuffixExtracted, expand_small_hir_alternations, flatten_top_alternation,
+    normalize_hir_for_rose, pack_anchored_dfas, pack_outfix_dfas, score_lit_set,
+    try_extract_anchored_char_run, try_extract_leftfix_trigger, try_extract_lit_suffix,
+    try_extract_lookaround_lit,
 };
 pub(crate) use decompose::is_pure_unanchored_exact_literals;
 use indexmap::IndexMap;
@@ -76,9 +80,97 @@ pub struct SuffixEntry {
     pub auto: AutomatonHeader,
     pub init_accept: SliceOffset<ReportId>,
     pub init_eod: SliceOffset<ReportId>,
+    pub max_span: u32,
     pub has_auto: u8,
     pub can_skip_first: u8,
-    pub pad: [u8; 30],
+    pub pad: [u8; 22],
+}
+
+fn compute_anchored_dag_max_span(sg: &NgGraph) -> u32 {
+    let n = sg.vertices.len();
+    if n <= NG_NUM_SPECIALS || n > 2048 {
+        return u32::MAX;
+    }
+    if sg.vertices[NG_START_DS]
+        .succs
+        .iter()
+        .any(|&v| v != NG_START_DS)
+    {
+        return u32::MAX;
+    }
+    // BFS reachability from NG_START over `v >= NG_NUM_SPECIALS`.
+    let mut reachable = vec![false; n];
+    let mut stack = Vec::new();
+    for &u in &sg.vertices[NG_START].succs {
+        if u >= NG_NUM_SPECIALS && !reachable[u] {
+            reachable[u] = true;
+            stack.push(u);
+        }
+    }
+    while let Some(v) = stack.pop() {
+        for &u in &sg.vertices[v].succs {
+            if u >= NG_NUM_SPECIALS {
+                if u == v {
+                    return u32::MAX;
+                }
+                if !reachable[u] {
+                    reachable[u] = true;
+                    stack.push(u);
+                }
+            }
+        }
+    }
+
+    let mut indeg = vec![0u32; n];
+    let mut reach_cnt = 0usize;
+    for v in NG_NUM_SPECIALS..n {
+        if !reachable[v] {
+            continue;
+        }
+        reach_cnt += 1;
+        for &u in &sg.vertices[v].succs {
+            if u >= NG_NUM_SPECIALS && reachable[u] {
+                indeg[u] += 1;
+            }
+        }
+    }
+    if reach_cnt == 0 {
+        return 1;
+    }
+
+    let mut dist = vec![0u32; n];
+    for &u in &sg.vertices[NG_START].succs {
+        if u >= NG_NUM_SPECIALS && reachable[u] {
+            dist[u] = 1;
+        }
+    }
+    let mut q = Vec::with_capacity(reach_cnt);
+    for v in NG_NUM_SPECIALS..n {
+        if reachable[v] && indeg[v] == 0 {
+            q.push(v);
+        }
+    }
+    let mut visited = 0usize;
+    let mut max_d = 1u32;
+    while let Some(v) = q.pop() {
+        visited += 1;
+        let dv = dist[v];
+        max_d = max_d.max(dv);
+        for &u in &sg.vertices[v].succs {
+            if u >= NG_NUM_SPECIALS && reachable[u] {
+                dist[u] = dist[u].max(dv.saturating_add(1));
+                indeg[u] -= 1;
+                if indeg[u] == 0 {
+                    q.push(u);
+                }
+            }
+        }
+    }
+    if visited != reach_cnt || max_d >= u32::MAX - 2 {
+        return u32::MAX;
+    }
+    // `max_d + 1` guarantees any DAG path dies to state 0 before `max_span` ends!
+    max_d + 1
 }
 
 #[repr(C)]
@@ -499,15 +591,14 @@ pub fn compile_rose(
                 && pat.ext.is_none_or(|e| e.min_length.unwrap_or(0) <= 1)
             {
                 let ext_v = pat.ext.unwrap_or_default();
-                sep_entries.push(SepEntry {
-                    min_offset: ext_v.min_offset.unwrap_or(0),
-                    max_offset: ext_v.max_offset.unwrap_or(u64::MAX),
-                    report_id: rep,
+                sep_entries.push(SepEntry::from_single_byte(
+                    raw_lit[0],
+                    is_ci,
+                    ext_v.min_offset.unwrap_or(0),
+                    ext_v.max_offset.unwrap_or(u64::MAX),
+                    rep,
                     ekey,
-                    byte: raw_lit[0],
-                    caseless: u8::from(is_ci),
-                    pad: [0; 6],
-                });
+                ));
             } else {
                 history_required = history_required.max(raw_lit.len().saturating_sub(1) as u32);
                 floating_lits.push(LiteralDef {
@@ -546,6 +637,8 @@ pub fn compile_rose(
             }
         })?;
 
+        let mut residual_parsed_opt: Option<ParsedRegex> = None;
+
         if fuzzy_dist.is_none() && !needs_som_tracking {
             let norm_parsed = if !parsed.effective_flags.contains(PatternFlags::UCP) {
                 let mut np = ParsedRegex {
@@ -561,26 +654,69 @@ pub fn compile_rose(
             };
 
             let mut try_emit_one = |sub_parsed: &ParsedRegex, rm_ref: &mut ReportManager| -> bool {
+                if !sub_parsed.effective_flags.contains(PatternFlags::UCP)
+                    && sub_parsed.effective_flags.contains(PatternFlags::SINGLEMATCH)
+                    && !sub_parsed.effective_flags.contains(PatternFlags::QUIET)
+                    && pat.ext.is_none_or(|e| e.min_length.unwrap_or(0) <= 1)
+                    && let Some(reach) = extract_single_byte_reach(&sub_parsed.hir)
+                    && !reach.is_empty()
+                {
+                    let rep =
+                        rm_ref.register_external(pat.id, sub_parsed.effective_flags, pat.ext, som);
+                    let ekey = report_ekey(rm_ref, rep);
+                    if ekey != u32::MAX {
+                        let ext_v = pat.ext.unwrap_or_default();
+                        sep_entries.push(SepEntry::from_reach(
+                            reach,
+                            ext_v.min_offset.unwrap_or(0),
+                            ext_v.max_offset.unwrap_or(u64::MAX),
+                            rep,
+                            ekey,
+                        ));
+                        return true;
+                    }
+                }
+
                 if let Some(exact_lits) = is_pure_unanchored_exact_literals(sub_parsed) {
                     let is_ci = sub_parsed.extracted.literals_caseless;
                     let rep =
                         rm_ref.register_external(pat.id, sub_parsed.effective_flags, pat.ext, som);
                     let ekey = report_ekey(rm_ref, rep);
-                    if exact_lits.len() == 1
-                        && exact_lits[0].len() == 1
-                        && ekey != u32::MAX
+                    if ekey != u32::MAX
                         && pat.ext.is_none_or(|e| e.min_length.unwrap_or(0) <= 1)
+                        && exact_lits.iter().any(|b| b.len() == 1)
                     {
                         let ext_v = pat.ext.unwrap_or_default();
-                        sep_entries.push(SepEntry {
-                            min_offset: ext_v.min_offset.unwrap_or(0),
-                            max_offset: ext_v.max_offset.unwrap_or(u64::MAX),
-                            report_id: rep,
-                            ekey,
-                            byte: exact_lits[0][0],
-                            caseless: u8::from(is_ci),
-                            pad: [0; 6],
-                        });
+                        let mut sep_reach = CharReach::empty();
+                        for lit_bytes in exact_lits {
+                            if lit_bytes.len() == 1 {
+                                if is_ci {
+                                    sep_reach |= CharReach::from_byte_caseless(lit_bytes[0]);
+                                } else {
+                                    sep_reach.set(lit_bytes[0]);
+                                }
+                            } else {
+                                history_required =
+                                    history_required.max(lit_bytes.len().saturating_sub(1) as u32);
+                                floating_lits.push(LiteralDef {
+                                    bytes: lit_bytes,
+                                    caseless: is_ci,
+                                    groups: 1,
+                                    report_id: rep,
+                                    ekey: u32::MAX,
+                                    bucket: 0,
+                                });
+                            }
+                        }
+                        if !sep_reach.is_empty() {
+                            sep_entries.push(SepEntry::from_reach(
+                                sep_reach,
+                                ext_v.min_offset.unwrap_or(0),
+                                ext_v.max_offset.unwrap_or(u64::MAX),
+                                rep,
+                                ekey,
+                            ));
+                        }
                     } else {
                         let lit_ekey = if exact_lits.len() == 1 { ekey } else { u32::MAX };
                         for lit_bytes in exact_lits {
@@ -869,44 +1005,118 @@ pub fn compile_rose(
                 continue;
             }
 
-            if !norm_parsed.effective_flags.contains(PatternFlags::UCP)
-                && let Some(expanded) = expand_small_hir_alternations(
+            if !norm_parsed.effective_flags.contains(PatternFlags::UCP) {
+                if let Some(expanded) = expand_small_hir_alternations(
                     &norm_parsed.hir,
                     norm_parsed.extracted.literals_caseless,
-                    32,
+                    128,
                 )
-                && expanded.len() > 1
-            {
-                let can_all = expanded.iter().all(|br_hir| {
-                    let mut br_parsed = ParsedRegex {
-                        id: norm_parsed.id,
-                        hir: br_hir.clone(),
-                        effective_flags: norm_parsed.effective_flags,
-                        extracted: Default::default(),
-                    };
-                    br_parsed.extracted.literals_caseless =
-                        norm_parsed.extracted.literals_caseless;
-                    can_decompose_single(&br_parsed, pat.ext, mode)
-                });
-                if can_all {
-                    for br_hir in expanded {
+                .filter(|v| v.len() > 1)
+                {
+                    let can_all = expanded.iter().all(|br_hir| {
                         let mut br_parsed = ParsedRegex {
                             id: norm_parsed.id,
-                            hir: br_hir,
+                            hir: br_hir.clone(),
                             effective_flags: norm_parsed.effective_flags,
                             extracted: Default::default(),
                         };
                         br_parsed.extracted.literals_caseless =
                             norm_parsed.extracted.literals_caseless;
-                        let ok = try_emit_one(&br_parsed, rm);
-                        debug_assert!(ok);
+                        can_decompose_single(&br_parsed, pat.ext, mode)
+                    });
+                    if can_all {
+                        for br_hir in expanded {
+                            let mut br_parsed = ParsedRegex {
+                                id: norm_parsed.id,
+                                hir: br_hir,
+                                effective_flags: norm_parsed.effective_flags,
+                                extracted: Default::default(),
+                            };
+                            br_parsed.extracted.literals_caseless =
+                                norm_parsed.extracted.literals_caseless;
+                            let ok = try_emit_one(&br_parsed, rm);
+                            debug_assert!(ok);
+                        }
+                        continue;
                     }
-                    continue;
+                }
+
+                if builder.automaton_backend() != crate::common::AutomatonBackend::Legacy
+                    && let Some(top_branches) = flatten_top_alternation(&norm_parsed.hir, 192)
+                {
+                    let mut decomposable = Vec::new();
+                    let mut residual = Vec::new();
+                    for br_hir in top_branches {
+                        let mut br_parsed = ParsedRegex {
+                            id: norm_parsed.id,
+                            hir: br_hir.clone(),
+                            effective_flags: norm_parsed.effective_flags,
+                            extracted: Default::default(),
+                        };
+                        br_parsed.extracted.literals_caseless =
+                            norm_parsed.extracted.literals_caseless;
+                        if can_decompose_single(&br_parsed, pat.ext, mode) {
+                            decomposable.push(br_parsed);
+                        } else {
+                            residual.push(br_hir);
+                        }
+                    }
+                    if !decomposable.is_empty() {
+                        for br_parsed in &decomposable {
+                            let ok = try_emit_one(br_parsed, rm);
+                            debug_assert!(ok);
+                        }
+                        if residual.is_empty() {
+                            continue;
+                        }
+                        let rem_hir = if residual.len() == 1 {
+                            residual.pop().unwrap()
+                        } else {
+                            regex_syntax::hir::Hir::alternation(residual)
+                        };
+                        let mut rem_parsed = ParsedRegex {
+                            id: parsed.id,
+                            hir: rem_hir,
+                            effective_flags: parsed.effective_flags,
+                            extracted: Default::default(),
+                        };
+                        rem_parsed.extracted.literals_caseless =
+                            parsed.extracted.literals_caseless;
+                        residual_parsed_opt = Some(rem_parsed);
+                    }
+                } else if let Some(top_branches) = flatten_top_alternation(&norm_parsed.hir, 128) {
+                    let can_all = top_branches.iter().all(|br_hir| {
+                        let mut br_parsed = ParsedRegex {
+                            id: norm_parsed.id,
+                            hir: br_hir.clone(),
+                            effective_flags: norm_parsed.effective_flags,
+                            extracted: Default::default(),
+                        };
+                        br_parsed.extracted.literals_caseless =
+                            norm_parsed.extracted.literals_caseless;
+                        can_decompose_single(&br_parsed, pat.ext, mode)
+                    });
+                    if can_all {
+                        for br_hir in top_branches {
+                            let mut br_parsed = ParsedRegex {
+                                id: norm_parsed.id,
+                                hir: br_hir,
+                                effective_flags: norm_parsed.effective_flags,
+                                extracted: Default::default(),
+                            };
+                            br_parsed.extracted.literals_caseless =
+                                norm_parsed.extracted.literals_caseless;
+                            let ok = try_emit_one(&br_parsed, rm);
+                            debug_assert!(ok);
+                        }
+                        continue;
+                    }
                 }
             }
         }
 
-        let mut g = build_pattern_graph(&parsed, pat.ext, rm)?;
+        let graph_parsed = residual_parsed_opt.as_ref().unwrap_or(&parsed);
+        let mut g = build_pattern_graph(graph_parsed, pat.ext, rm)?;
         if let Some((dist, is_hamming)) = fuzzy_dist {
             g = apply_fuzzy_graph(
                 &g,
@@ -1209,7 +1419,7 @@ pub fn compile_rose(
             builder.push_slice(&ps.init_eod)
         };
         let can_skip = ps.init_accept.is_empty() && ps.init_eod.is_empty();
-        let (has_auto, can_skip_first, start_reach, auto) = if let Some(ref sg) = ps.ng {
+        let (has_auto, can_skip_first, start_reach, auto, max_span) = if let Some(ref sg) = ps.ng {
             let mut sr = CharReach::empty();
             if can_skip {
                 for &vi in &sg.vertices[NG_START].succs {
@@ -1218,21 +1428,33 @@ pub fn compile_rose(
                     }
                 }
             }
+            let span = if builder.automaton_backend() == crate::common::AutomatonBackend::Legacy {
+                u32::MAX
+            } else {
+                compute_anchored_dag_max_span(sg)
+            };
             let off = compile_automaton(builder, sg);
             let hdr = *builder.peek_pod(off);
             max_auto_scratch = max_auto_scratch.max(hdr.scratch_bytes as u32);
-            (1u8, u8::from(can_skip), sr, hdr)
+            (1u8, u8::from(can_skip), sr, hdr, span)
         } else {
-            (0u8, 0u8, CharReach::empty(), AutomatonHeader::zeroed())
+            (
+                0u8,
+                0u8,
+                CharReach::empty(),
+                AutomatonHeader::zeroed(),
+                u32::MAX,
+            )
         };
         suffix_entries.push(SuffixEntry {
             start_reach,
             auto,
             init_accept,
             init_eod,
+            max_span,
             has_auto,
             can_skip_first,
-            pad: [0; 30],
+            pad: [0; 22],
         });
     }
 

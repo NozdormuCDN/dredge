@@ -3,10 +3,10 @@ pub use stream::Stream;
 use stream::STREAM_INLINE_LBR_CAP;
 
 use crate::common::{
-    AlignedSlab, BytecodeBuilder, CompileError, DatabaseError, MmBitLayout, MmBitMut, ModeTag,
-    Offset, PACKED_REPORT_EXTERNAL, PACKED_REPORT_QUIET, PACKED_REPORT_SOM_LEFT, PackedReport,
-    Platform, ReportId, ReportKind, ReportManager, ScanError, SimdLevel, SliceOffset,
-    host_platform,
+    AlignedSlab, AutomatonBackend, BytecodeBuilder, CompileError, DatabaseError, LiteralBackend,
+    MmBitLayout, MmBitMut, ModeTag, Offset, PACKED_REPORT_EXTERNAL, PACKED_REPORT_QUIET,
+    PACKED_REPORT_SOM_LEFT, PackedReport, Platform, ReportId, ReportKind, ReportManager, ScanError,
+    SimdLevel, SliceOffset, host_platform,
 };
 use crate::compile::{NG_START, NG_START_DS, build_pattern_graph, merge_graphs};
 use crate::lit::{
@@ -16,7 +16,7 @@ use crate::lit::{
 use crate::nfa::lbr::LbrGapState;
 use crate::nfa::limex::LazyDfaCache;
 use crate::nfa::{
-    AutomatonHeader, compile_automaton_fast_scan, exec_automaton_block,
+    AutomatonHeader, exec_automaton_block,
 };
 use crate::rose::{
     ActiveSuffix, RawChunkHit, RoseHeader, compile_rose, exec_rose_chunk,
@@ -127,6 +127,7 @@ pub struct Scratch {
     pub(crate) spawned_suffixes: Vec<(usize, u32)>,
     pub(crate) vectored_history: Vec<u8>,
     pub(crate) lazy_dfa: LazyDfaCache,
+    pub(crate) rose_lazy_caches: Vec<LazyDfaCache>,
     pub(crate) bound: bool,
 }
 
@@ -421,6 +422,7 @@ impl Database<Block> {
             raw_hits,
             spawned_suffixes,
             lazy_dfa,
+            rose_lazy_caches,
             ..
         } = scratch;
 
@@ -465,7 +467,7 @@ impl Database<Block> {
             let mut sep_hits = smallvec::SmallVec::<[(usize, ReportId); 16]>::new();
             if !pure_hdr.sep.is_null() {
                 let sep_hdr = self.slab.get_pod(pure_hdr.sep).unwrap();
-                collect_sep_hits(&self.slab, sep_hdr, 0, data, None, &mut sep_hits);
+                collect_sep_hits(&self.slab, sep_hdr, 0, data, None, self.simd_level, &mut sep_hits);
             }
             let mut sep_cursor = 0usize;
             let mut exhausted_set_count = 0u32;
@@ -655,6 +657,7 @@ impl Database<Block> {
                     lbr_touched,
                     raw_hits,
                     spawned_suffixes,
+                    rose_lazy_caches,
                     auto_bytes,
                     som_slots,
                     &[],
@@ -680,6 +683,8 @@ impl Database<Block> {
 #[derive(Clone, Debug)]
 pub struct Compiler {
     platform: Platform,
+    literal_backend: LiteralBackend,
+    automaton_backend: AutomatonBackend,
 }
 
 impl Default for Compiler {
@@ -692,11 +697,23 @@ impl Compiler {
     pub fn new() -> Self {
         Self {
             platform: host_platform(),
+            literal_backend: LiteralBackend::Auto,
+            automaton_backend: AutomatonBackend::Auto,
         }
     }
 
     pub fn with_platform(mut self, platform: Platform) -> Self {
         self.platform = platform;
+        self
+    }
+
+    pub fn with_literal_backend(mut self, backend: LiteralBackend) -> Self {
+        self.literal_backend = backend;
+        self
+    }
+
+    pub fn with_automaton_backend(mut self, backend: AutomatonBackend) -> Self {
+        self.automaton_backend = backend;
         self
     }
 
@@ -785,7 +802,12 @@ impl Compiler {
         horizon: SomHorizon,
     ) -> Result<AlignedSlab, CompileError> {
         let mut rm = ReportManager::new();
-        let mut builder = BytecodeBuilder::new(mode, self.platform);
+        let mut builder = BytecodeBuilder::new_with_backends(
+            mode,
+            self.platform,
+            self.literal_backend,
+            self.automaton_backend,
+        );
         let artifacts = compile_rose(&mut builder, patterns, &mut rm, self.platform)?;
         let rose_hdr = *builder.peek_pod(artifacts.rose_offset);
         let packed_reports = rm.to_packed_vec();
@@ -885,15 +907,14 @@ impl Compiler {
                         && pat.ext.is_none_or(|e| e.min_length.unwrap_or(0) <= 1)
                     {
                         let ext_v = pat.ext.unwrap_or_default();
-                        sep_entries.push(SepEntry {
-                            min_offset: ext_v.min_offset.unwrap_or(0),
-                            max_offset: ext_v.max_offset.unwrap_or(u64::MAX),
+                        sep_entries.push(SepEntry::from_single_byte(
+                            raw_bytes[0],
+                            is_ci,
+                            ext_v.min_offset.unwrap_or(0),
+                            ext_v.max_offset.unwrap_or(u64::MAX),
                             report_id,
                             ekey,
-                            byte: raw_bytes[0],
-                            caseless: u8::from(is_ci),
-                            pad: [0; 6],
-                        });
+                        ));
                     } else {
                         max_hist = max_hist.max(raw_bytes.len().saturating_sub(1) as u32);
                         lits.push(LiteralDef {
@@ -943,21 +964,40 @@ impl Compiler {
                         ReportKind::InternalRole { .. } => u32::MAX,
                     };
                     let is_ci = parsed.extracted.literals_caseless;
-                    if exact_lits.len() == 1
-                        && exact_lits[0].len() == 1
-                        && ekey != u32::MAX
+                    if ekey != u32::MAX
                         && pat.ext.is_none_or(|e| e.min_length.unwrap_or(0) <= 1)
+                        && exact_lits.iter().any(|b| b.len() == 1)
                     {
                         let ext_v = pat.ext.unwrap_or_default();
-                        sep_entries.push(SepEntry {
-                            min_offset: ext_v.min_offset.unwrap_or(0),
-                            max_offset: ext_v.max_offset.unwrap_or(u64::MAX),
-                            report_id,
-                            ekey,
-                            byte: exact_lits[0][0],
-                            caseless: u8::from(is_ci),
-                            pad: [0; 6],
-                        });
+                        let mut sep_reach = crate::common::CharReach::empty();
+                        for bytes in exact_lits {
+                            if bytes.len() == 1 {
+                                if is_ci {
+                                    sep_reach |= crate::common::CharReach::from_byte_caseless(bytes[0]);
+                                } else {
+                                    sep_reach.set(bytes[0]);
+                                }
+                            } else {
+                                max_hist = max_hist.max(bytes.len().saturating_sub(1) as u32);
+                                lits.push(LiteralDef {
+                                    bytes,
+                                    caseless: is_ci,
+                                    groups: 1,
+                                    report_id,
+                                    ekey: u32::MAX,
+                                    bucket: 0,
+                                });
+                            }
+                        }
+                        if !sep_reach.is_empty() {
+                            sep_entries.push(SepEntry::from_reach(
+                                sep_reach,
+                                ext_v.min_offset.unwrap_or(0),
+                                ext_v.max_offset.unwrap_or(u64::MAX),
+                                report_id,
+                                ekey,
+                            ));
+                        }
                     } else {
                         for bytes in exact_lits {
                             max_hist = max_hist.max(bytes.len().saturating_sub(1) as u32);
@@ -976,7 +1016,12 @@ impl Compiler {
             }
         }
 
-        let mut builder = BytecodeBuilder::new(mode, self.platform);
+        let mut builder = BytecodeBuilder::new_with_backends(
+            mode,
+            self.platform,
+            self.literal_backend,
+            self.automaton_backend,
+        );
         let hwlm_off = if lits.is_empty() {
             Offset::null()
         } else {
@@ -1077,8 +1122,13 @@ impl Compiler {
         empty_eod_reps.sort_unstable();
         empty_eod_reps.dedup();
 
-        let mut builder = BytecodeBuilder::new(mode, self.platform);
-        let auto_off = compile_automaton_fast_scan(&mut builder, &merged, 2048);
+        let mut builder = BytecodeBuilder::new_with_backends(
+            mode,
+            self.platform,
+            self.literal_backend,
+            self.automaton_backend,
+        );
+        let auto_off = crate::nfa::compile_automaton_root(&mut builder, &merged);
         let packed_reports = rm.to_packed_vec();
         let reports_off = builder.push_slice(&packed_reports);
         let bos_off = builder.push_slice(&bos_reps);

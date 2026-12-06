@@ -11,6 +11,25 @@ pub const DATABASE_VERSION: u32 = 1;
 pub const SLAB_ALIGNMENT: usize = 64;
 
 #[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LiteralBackend {
+    #[default]
+    Auto = 0,
+    Harry = 1,
+    Legacy = 2,
+    Fdr = 3,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AutomatonBackend {
+    #[default]
+    Auto = 0,
+    Hyperflex = 1,
+    Legacy = 2,
+}
+
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModeTag {
     Block = 1,
@@ -256,17 +275,48 @@ impl Drop for AlignedSlab {
 pub struct BytecodeBuilder {
     mode: ModeTag,
     platform: Platform,
+    literal_backend: LiteralBackend,
+    automaton_backend: AutomatonBackend,
     buf: Vec<u8>,
 }
 
 impl BytecodeBuilder {
     pub fn new(mode: ModeTag, platform: Platform) -> Self {
+        Self::new_with_backends(mode, platform, LiteralBackend::Auto, AutomatonBackend::Auto)
+    }
+
+    pub fn new_with_backend(
+        mode: ModeTag,
+        platform: Platform,
+        literal_backend: LiteralBackend,
+    ) -> Self {
+        Self::new_with_backends(mode, platform, literal_backend, AutomatonBackend::Auto)
+    }
+
+    pub fn new_with_backends(
+        mode: ModeTag,
+        platform: Platform,
+        literal_backend: LiteralBackend,
+        automaton_backend: AutomatonBackend,
+    ) -> Self {
         assert_eq!(size_of::<DatabaseHeader>(), SLAB_ALIGNMENT);
         Self {
             mode,
             platform,
+            literal_backend,
+            automaton_backend,
             buf: vec![0u8; size_of::<DatabaseHeader>()],
         }
+    }
+
+    #[inline]
+    pub const fn literal_backend(&self) -> LiteralBackend {
+        self.literal_backend
+    }
+
+    #[inline]
+    pub const fn automaton_backend(&self) -> AutomatonBackend {
+        self.automaton_backend
     }
 
     #[inline]
@@ -290,6 +340,12 @@ impl BytecodeBuilder {
         let offset = u32::try_from(self.buf.len()).expect("bytecode exceeds 4 GiB");
         self.buf.extend_from_slice(bytemuck::bytes_of(value));
         Offset::from_raw(offset)
+    }
+
+    pub fn read_pod<T: Pod>(&self, offset: Offset<T>) -> T {
+        let start = offset.raw_offset() as usize;
+        let end = start + size_of::<T>();
+        bytemuck::pod_read_unaligned(&self.buf[start..end])
     }
 
     pub fn peek_pod<T: Pod>(&self, offset: Offset<T>) -> &T {

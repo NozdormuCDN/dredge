@@ -167,6 +167,377 @@ pub(crate) fn determinize_ng(ng: &NgGraph, max_states: usize) -> Option<RawDfa> 
     })
 }
 
+pub(crate) fn determinize_ng_minimized(ng: &NgGraph, max_states: usize) -> Option<RawDfa> {
+    determinize_ng(ng, max_states).map(minimize_raw_dfa)
+}
+
+pub(crate) fn minimize_raw_dfa(raw: RawDfa) -> RawDfa {
+    let total = raw.transitions.len();
+    if total <= 1 {
+        return raw;
+    }
+    let alpha = raw.classes.alphabet_len();
+
+    // 1. Forward reachability from {anchored_start, unanchored_start}.
+    let mut reachable = vec![false; total];
+    let mut q = VecDeque::new();
+    reachable[0] = true;
+    for &st in &[raw.unanchored_start, raw.anchored_start] {
+        if st < total && !reachable[st] {
+            reachable[st] = true;
+            q.push_back(st);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        for &v in &raw.transitions[u][..alpha] {
+            if !reachable[v] {
+                reachable[v] = true;
+                q.push_back(v);
+            }
+        }
+    }
+
+    // 2. Backward productivity from reachable accepting / EOD states.
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); total];
+    for u in 1..total {
+        if !reachable[u] {
+            continue;
+        }
+        for &v in &raw.transitions[u][..alpha] {
+            if v != 0 && reachable[v] {
+                rev_adj[v].push(u);
+            }
+        }
+    }
+    let mut productive = vec![false; total];
+    for s in 1..total {
+        if reachable[s] && (!raw.accepts[s].is_empty() || !raw.eods[s].is_empty()) {
+            productive[s] = true;
+            q.push_back(s);
+        }
+    }
+    while let Some(v) = q.pop_front() {
+        for &u in &rev_adj[v] {
+            if !productive[u] {
+                productive[u] = true;
+                q.push_back(u);
+            }
+        }
+    }
+
+    // Compact live states: 0 is dead, 1..n_live are reachable & productive.
+    let mut old_to_live = vec![0usize; total];
+    let mut live_to_old = vec![0usize];
+    for s in 1..total {
+        if reachable[s] && productive[s] {
+            old_to_live[s] = live_to_old.len();
+            live_to_old.push(s);
+        }
+    }
+    let n = live_to_old.len();
+    if n <= 1 {
+        let classes = compress_byte_classes(&raw.classes, &[vec![0usize; alpha]]);
+        let new_alpha = classes.alphabet_len();
+        return RawDfa {
+            classes,
+            transitions: vec![vec![0; new_alpha]],
+            accepts: vec![Vec::new()],
+            eods: vec![Vec::new()],
+            accels: vec![AccelScheme::none()],
+            anchored_start: 0,
+            unanchored_start: 0,
+        };
+    }
+
+    let mut live_trans = vec![vec![0usize; alpha]; n];
+    for (ls, &os) in live_to_old.iter().enumerate().skip(1) {
+        for c in 0..alpha {
+            live_trans[ls][c] = old_to_live[raw.transitions[os][c]];
+        }
+    }
+
+    // 3. Hopcroft partition refinement on 0..n (partition 0 = {0}).
+    // Build CSR inverse transitions inv_edges[c][target] -> list of source states.
+    let mut inv_counts = vec![0u32; alpha * n];
+    for row in &live_trans {
+        for (c, &v) in row.iter().enumerate() {
+            inv_counts[c * n + v] += 1;
+        }
+    }
+    let mut inv_offsets = vec![0u32; alpha * n + 1];
+    for i in 0..(alpha * n) {
+        inv_offsets[i + 1] = inv_offsets[i] + inv_counts[i];
+    }
+    let mut inv_data = vec![0u32; inv_offsets[alpha * n] as usize];
+    inv_counts.copy_from_slice(&inv_offsets[..alpha * n]);
+    for (u, row) in live_trans.iter().enumerate() {
+        for (c, &v) in row.iter().enumerate() {
+            let pos = inv_counts[c * n + v] as usize;
+            inv_data[pos] = u as u32;
+            inv_counts[c * n + v] += 1;
+        }
+    }
+
+    let mut elems: Vec<usize> = (0..n).collect();
+    let mut elem_pos: Vec<usize> = (0..n).collect();
+    let mut state_block = vec![0usize; n];
+    let mut block_start = vec![0usize];
+    let mut block_end = vec![1usize];
+
+    // Group 1..n by (accepts, eods) signature.
+    let mut sig_map: FxHashMap<(&[ReportId], &[ReportId]), Vec<usize>> = FxHashMap::default();
+    let mut sig_order: Vec<(&[ReportId], &[ReportId])> = Vec::new();
+    for ls in 1..n {
+        let os = live_to_old[ls];
+        let key = (raw.accepts[os].as_slice(), raw.eods[os].as_slice());
+        if let Some(list) = sig_map.get_mut(&key) {
+            list.push(ls);
+        } else {
+            sig_order.push(key);
+            sig_map.insert(key, vec![ls]);
+        }
+    }
+
+    let mut cursor = 1usize;
+    for key in sig_order {
+        let list = &sig_map[&key];
+        let b_id = block_start.len();
+        block_start.push(cursor);
+        for &ls in list {
+            elems[cursor] = ls;
+            elem_pos[ls] = cursor;
+            state_block[ls] = b_id;
+            cursor += 1;
+        }
+        block_end.push(cursor);
+    }
+
+    let mut in_worklist = vec![true; block_start.len()];
+    let mut worklist: VecDeque<usize> = (0..block_start.len()).collect();
+    let mut touched_blocks: Vec<usize> = Vec::new();
+    let mut block_hit_count = vec![0usize; n + 1];
+    let mut involved_states: Vec<usize> = Vec::new();
+
+    while let Some(splitter) = worklist.pop_front() {
+        in_worklist[splitter] = false;
+        let sp_s = block_start[splitter];
+        let sp_e = block_end[splitter];
+        let splitter_snapshot: Vec<usize> = elems[sp_s..sp_e].to_vec();
+
+        for c in 0..alpha {
+            involved_states.clear();
+            for &target in &splitter_snapshot {
+                let off0 = inv_offsets[c * n + target] as usize;
+                let off1 = inv_offsets[c * n + target + 1] as usize;
+                for &src_u32 in &inv_data[off0..off1] {
+                    let src = src_u32 as usize;
+                    let b = state_block[src];
+                    if block_end[b] - block_start[b] <= 1 {
+                        continue;
+                    }
+                    if block_hit_count[b] == 0 {
+                        touched_blocks.push(b);
+                    }
+                    block_hit_count[b] += 1;
+                    involved_states.push(src);
+                }
+            }
+            if touched_blocks.is_empty() {
+                continue;
+            }
+
+            // Move hit elements of each split block to the end of their block.
+            for &src in &involved_states {
+                let b = state_block[src];
+                let len_b = block_end[b] - block_start[b];
+                if block_hit_count[b] == len_b {
+                    continue;
+                }
+                // Swap `src` into `block_end[b] - 1` using a moving boundary? We can use a per-block cursor!
+                let _ = src;
+            }
+
+            // Clean per-block split using block_cursor initialized lazily.
+            // Reset hit counts and split blocks where 0 < hit_count < len_b.
+            // To do O(|involved|) swaps without extra full arrays:
+            for &b in &touched_blocks {
+                let len_b = block_end[b] - block_start[b];
+                if block_hit_count[b] == len_b {
+                    block_hit_count[b] = 0;
+                }
+            }
+            for &src in &involved_states {
+                let b = state_block[src];
+                let hits_rem = block_hit_count[b];
+                if hits_rem == 0 {
+                    continue;
+                }
+                // `block_end[b] - hits_rem` not yet used: swap `src` with `block_start[b]`-side?
+                // Even simpler: swap `src` into `block_end[b] - 1` and decrement `block_end[b]` temporarily!
+                let swap_idx = block_end[b] - 1;
+                let cur_idx = elem_pos[src];
+                let other = elems[swap_idx];
+                elems.swap(cur_idx, swap_idx);
+                elem_pos[src] = swap_idx;
+                elem_pos[other] = cur_idx;
+                block_end[b] -= 1;
+            }
+
+            for &b in &touched_blocks {
+                let hits = block_hit_count[b];
+                if hits == 0 {
+                    continue;
+                }
+                block_hit_count[b] = 0;
+                // Currently `block_start[b] .. block_end[b]` has non-hit elements,
+                // and `block_end[b] .. block_end[b] + hits` has the hit elements!
+                let split_mid = block_end[b];
+                let orig_end = split_mid + hits;
+                let new_b = block_start.len();
+                block_start.push(split_mid);
+                block_end.push(orig_end);
+                in_worklist.push(false);
+                for &el in &elems[split_mid..orig_end] {
+                    state_block[el] = new_b;
+                }
+
+                let left_len = split_mid - block_start[b];
+                let right_len = hits;
+                if in_worklist[b] {
+                    in_worklist[new_b] = true;
+                    worklist.push_back(new_b);
+                } else if left_len <= right_len {
+                    in_worklist[b] = true;
+                    worklist.push_back(b);
+                } else {
+                    in_worklist[new_b] = true;
+                    worklist.push_back(new_b);
+                }
+            }
+            touched_blocks.clear();
+        }
+    }
+
+    // Order blocks canonically: block of state 0 is 0; BFS order from starts for locality.
+    let num_blocks = block_start.len();
+    let mut block_to_min = vec![usize::MAX; num_blocks];
+    let mut min_rep_live = Vec::with_capacity(num_blocks);
+    block_to_min[state_block[0]] = 0;
+    min_rep_live.push(0usize);
+
+    let u_start_live = old_to_live[raw.unanchored_start];
+    let a_start_live = old_to_live[raw.anchored_start];
+    let mut bfs_blocks = VecDeque::new();
+    for &st in &[u_start_live, a_start_live] {
+        let b = state_block[st];
+        if block_to_min[b] == usize::MAX {
+            block_to_min[b] = min_rep_live.len();
+            min_rep_live.push(elems[block_start[b]]);
+            bfs_blocks.push_back(b);
+        }
+    }
+    while let Some(b) = bfs_blocks.pop_front() {
+        let rep = elems[block_start[b]];
+        for c in 0..alpha {
+            let nb = state_block[live_trans[rep][c]];
+            if block_to_min[nb] == usize::MAX {
+                block_to_min[nb] = min_rep_live.len();
+                min_rep_live.push(elems[block_start[nb]]);
+                bfs_blocks.push_back(nb);
+            }
+        }
+    }
+    for b in 0..num_blocks {
+        if block_to_min[b] == usize::MAX {
+            block_to_min[b] = min_rep_live.len();
+            min_rep_live.push(elems[block_start[b]]);
+        }
+    }
+
+    let min_n = min_rep_live.len();
+    let mut min_trans_old_alpha = vec![vec![0usize; alpha]; min_n];
+    for (ms, &rep_ls) in min_rep_live.iter().enumerate() {
+        for c in 0..alpha {
+            min_trans_old_alpha[ms][c] = block_to_min[state_block[live_trans[rep_ls][c]]];
+        }
+    }
+
+    // 4. Re-compress equivalence classes by deduplicating identical columns across `0..min_n`.
+    let new_classes = compress_byte_classes(&raw.classes, &min_trans_old_alpha);
+    let new_alpha = new_classes.alphabet_len();
+    let mut rep_old_cls = vec![0usize; new_alpha];
+    for b in 0..=255u8 {
+        let nc = new_classes.classify(b);
+        rep_old_cls[nc] = raw.classes.classify(b);
+    }
+
+    let mut transitions = vec![vec![0usize; new_alpha]; min_n];
+    let mut accepts = Vec::with_capacity(min_n);
+    let mut eods = Vec::with_capacity(min_n);
+    let mut accels = vec![AccelScheme::none(); min_n];
+
+    for (ms, &rep_ls) in min_rep_live.iter().enumerate() {
+        for nc in 0..new_alpha {
+            transitions[ms][nc] = min_trans_old_alpha[ms][rep_old_cls[nc]];
+        }
+        let os = live_to_old[rep_ls];
+        accepts.push(raw.accepts[os].clone());
+        eods.push(raw.eods[os].clone());
+        if ms != 0 && accepts[ms].is_empty() {
+            let mut exit_reach = CharReach::empty();
+            for b in 0..=255u8 {
+                let nc = new_classes.classify(b);
+                if transitions[ms][nc] != ms {
+                    exit_reach.set(b);
+                }
+            }
+            accels[ms] = AccelScheme::from_exit_reach(&exit_reach);
+        }
+    }
+
+    RawDfa {
+        classes: new_classes,
+        transitions,
+        accepts,
+        eods,
+        accels,
+        anchored_start: block_to_min[state_block[a_start_live]],
+        unanchored_start: block_to_min[state_block[u_start_live]],
+    }
+}
+
+fn compress_byte_classes(old_map: &ByteClassMap, trans: &[Vec<usize>]) -> ByteClassMap {
+    let old_alpha = old_map.alphabet_len();
+    let mut col_to_new: FxHashMap<Vec<usize>, u8> = FxHashMap::default();
+    let mut old_cls_to_new = vec![0u8; old_alpha];
+    let mut next_cls = 0u16;
+    for oc in 0..old_alpha {
+        let col: Vec<usize> = trans.iter().map(|row| row[oc]).collect();
+        let assigned = if let Some(&id) = col_to_new.get(&col) {
+            id
+        } else {
+            let id = next_cls as u8;
+            next_cls += 1;
+            col_to_new.insert(col, id);
+            id
+        };
+        old_cls_to_new[oc] = assigned;
+    }
+    let mut classes = [0u8; 256];
+    for b in 0..256 {
+        classes[b] = old_cls_to_new[old_map.classes[b] as usize];
+    }
+    let alphabet_len = next_cls.max(1);
+    let stride = (alphabet_len as usize).next_power_of_two();
+    let stride_shift = stride.trailing_zeros() as u8;
+    ByteClassMap {
+        classes,
+        alphabet_len,
+        stride_shift,
+        pad: 0,
+    }
+}
+
 pub fn try_compile_mcclellan(
     builder: &mut BytecodeBuilder,
     ng: &NgGraph,

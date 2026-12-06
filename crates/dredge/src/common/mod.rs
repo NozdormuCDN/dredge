@@ -12,8 +12,8 @@ pub use report::{
     PackedReport, Report, ReportId, ReportKind, ReportManager,
 };
 pub use slab::{
-    AlignedSlab, BytecodeBuilder, DATABASE_MAGIC, DATABASE_VERSION, DatabaseHeader, ModeTag,
-    Offset, SLAB_ALIGNMENT, SliceOffset,
+    AlignedSlab, AutomatonBackend, BytecodeBuilder, DATABASE_MAGIC, DATABASE_VERSION,
+    DatabaseHeader, LiteralBackend, ModeTag, Offset, SLAB_ALIGNMENT, SliceOffset,
 };
 pub use dredge_simd::{Arch, Platform, SimdLevel, host_platform};
 pub use dredge_syntax::{ExprExt, Expression, Pattern, PatternFlags, PatternId, SomHorizon, SomMode};

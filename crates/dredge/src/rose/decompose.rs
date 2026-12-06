@@ -4,7 +4,9 @@ use crate::compile::{
     reduce_graph,
 };
 use crate::lit::confirm::fold_ascii_upper;
-use crate::nfa::lbr::{coalesce_lit_prefix, extract_const_lit_set, extract_single_byte_reach};
+use crate::nfa::lbr::{
+    coalesce_lit_prefix_with_limit, extract_const_lit_set_with_limit, extract_single_byte_reach,
+};
 use crate::nfa::mcclellan::determinize_ng;
 use crate::nfa::{AutomatonHeader, compile_automaton_fast_scan};
 use crate::rose::{ContiguousLookbehind, LookaroundCheck};
@@ -133,7 +135,7 @@ fn expand_small_hir_inner(
     caseless_mode: bool,
     max_branches: usize,
 ) -> Option<Vec<Hir>> {
-    if extract_const_lit_set(hir, caseless_mode).is_some() {
+    if extract_const_lit_set_with_limit(hir, caseless_mode, 1024).is_some() {
         return Some(vec![hir.clone()]);
     }
     match hir.kind() {
@@ -203,21 +205,77 @@ pub fn expand_small_hir_alternations(
     Some(out)
 }
 
+pub fn flatten_top_alternation(hir: &Hir, max_branches: usize) -> Option<Vec<Hir>> {
+    fn unwrap_captures(mut h: &Hir) -> &Hir {
+        while let HirKind::Capture(c) = h.kind() {
+            h = &c.sub;
+        }
+        h
+    }
+
+    fn collect(h: &Hir, lead_look: Option<Look>, out: &mut Vec<Hir>, limit: usize) -> bool {
+        let u = unwrap_captures(h);
+        match u.kind() {
+            HirKind::Alternation(subs) => {
+                for s in subs {
+                    if !collect(s, lead_look, out, limit) {
+                        return false;
+                    }
+                }
+                true
+            }
+            HirKind::Concat(subs) if lead_look.is_none() && subs.len() == 2 => {
+                if let HirKind::Look(lk) = unwrap_captures(&subs[0]).kind()
+                    && matches!(unwrap_captures(&subs[1]).kind(), HirKind::Alternation(_))
+                {
+                    return collect(&subs[1], Some(*lk), out, limit);
+                }
+                if out.len() >= limit {
+                    return false;
+                }
+                let norm = normalize_hir_for_rose(u);
+                out.push(norm);
+                true
+            }
+            _ => {
+                if out.len() >= limit {
+                    return false;
+                }
+                let norm = normalize_hir_for_rose(u);
+                if matches!(norm.kind(), HirKind::Alternation(_)) {
+                    collect(&norm, lead_look, out, limit)
+                } else if let Some(lk) = lead_look {
+                    out.push(Hir::concat(vec![Hir::look(lk), norm]));
+                    true
+                } else {
+                    out.push(norm);
+                    true
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if collect(hir, None, &mut out, max_branches) && out.len() > 1 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn is_pure_unanchored_exact_literals(parsed: &ParsedRegex) -> Option<Vec<Vec<u8>>> {
     if has_any_look(&parsed.hir) {
         return None;
     }
     let caseless_mode = parsed.extracted.literals_caseless;
     if !parsed.effective_flags.contains(PatternFlags::UCP)
-        && let Some(lits) = extract_const_lit_set(&parsed.hir, caseless_mode)
+        && let Some(lits) = extract_const_lit_set_with_limit(&parsed.hir, caseless_mode, 1024)
         && !lits.is_empty()
-        && lits.len() <= 16
         && lits.iter().all(|l| !l.is_empty())
     {
         return Some(lits);
     }
     let exact = parsed.extracted.exact_literals.as_ref()?;
-    if exact.is_empty() || exact.len() > 16 || exact.iter().any(|l| l.is_empty()) {
+    if exact.is_empty() || exact.len() > 1024 || exact.iter().any(|l| l.is_empty()) {
         return None;
     }
     Some(exact.clone())
@@ -277,6 +335,84 @@ pub fn try_extract_anchored_char_run(hir: &Hir) -> Option<(CharReach, u32, u32)>
     Some((reach, rep.min, max_v))
 }
 
+fn starts_with_boundary_look(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Empty => false,
+        HirKind::Look(
+            Look::WordAscii
+            | Look::WordAsciiNegate
+            | Look::WordUnicode
+            | Look::WordUnicodeNegate
+            | Look::WordStartAscii
+            | Look::WordEndAscii
+            | Look::WordStartHalfAscii
+            | Look::WordEndHalfAscii
+            | Look::WordStartUnicode
+            | Look::WordEndUnicode
+            | Look::WordStartHalfUnicode
+            | Look::WordEndHalfUnicode
+            | Look::Start
+            | Look::StartLF
+            | Look::StartCRLF,
+        ) => true,
+        HirKind::Look(_) => false,
+        HirKind::Capture(c) => starts_with_boundary_look(&c.sub),
+        HirKind::Repetition(r) => starts_with_boundary_look(&r.sub),
+        HirKind::Concat(subs) => {
+            for s in subs {
+                if starts_with_boundary_look(s) {
+                    return true;
+                }
+                if s.properties().minimum_len().unwrap_or(0) > 0 {
+                    return false;
+                }
+            }
+            false
+        }
+        HirKind::Alternation(subs) => subs.iter().any(starts_with_boundary_look),
+        _ => false,
+    }
+}
+
+fn ends_with_boundary_look(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Empty => false,
+        HirKind::Look(
+            Look::WordAscii
+            | Look::WordAsciiNegate
+            | Look::WordUnicode
+            | Look::WordUnicodeNegate
+            | Look::WordStartAscii
+            | Look::WordEndAscii
+            | Look::WordStartHalfAscii
+            | Look::WordEndHalfAscii
+            | Look::WordStartUnicode
+            | Look::WordEndUnicode
+            | Look::WordStartHalfUnicode
+            | Look::WordEndHalfUnicode
+            | Look::End
+            | Look::EndLF
+            | Look::EndCRLF,
+        ) => true,
+        HirKind::Look(_) => false,
+        HirKind::Capture(c) => ends_with_boundary_look(&c.sub),
+        HirKind::Repetition(r) => ends_with_boundary_look(&r.sub),
+        HirKind::Concat(subs) => {
+            for s in subs.iter().rev() {
+                if ends_with_boundary_look(s) {
+                    return true;
+                }
+                if s.properties().minimum_len().unwrap_or(0) > 0 {
+                    return false;
+                }
+            }
+            false
+        }
+        HirKind::Alternation(subs) => subs.iter().any(ends_with_boundary_look),
+        _ => false,
+    }
+}
+
 fn build_anchored_suffix(
     id: dredge_syntax::PatternId,
     flags: PatternFlags,
@@ -284,6 +420,9 @@ fn build_anchored_suffix(
     ext: Option<ExprExt>,
     rm: &mut ReportManager,
 ) -> Option<(Vec<ReportId>, Vec<ReportId>, Option<NgGraph>)> {
+    if starts_with_boundary_look(&rem_hir) {
+        return None;
+    }
     let anchored_hir = Hir::concat(vec![Hir::look(Look::Start), rem_hir]);
     let sub_parsed = ParsedRegex {
         id,
@@ -390,7 +529,7 @@ pub fn try_extract_lookaround_lit(
         return None;
     }
     let caseless_mode = parsed.extracted.literals_caseless;
-    let (lits, mut end_idx) = coalesce_lit_prefix(&subs, 1, caseless_mode)?;
+    let (lits, mut end_idx) = coalesce_lit_prefix_with_limit(&subs, 1, caseless_mode, 1024)?;
     let min_l = lits.iter().map(|b| b.len()).min().unwrap_or(0);
     let max_l = lits.iter().map(|b| b.len()).max().unwrap_or(0);
     if min_l < 3 {
@@ -450,7 +589,7 @@ pub fn try_extract_lookaround_lit(
     };
 
     let mut trail_check: Option<LookaroundCheck> = None;
-    if mode == ModeTag::Block && end_idx + 1 == subs.len() {
+    if mode == ModeTag::Block && end_idx < subs.len() {
         match subs[end_idx].kind() {
             HirKind::Look(Look::WordAscii) => {
                 let all_word = lits.iter().all(|b| is_ascii_word_byte(*b.last().unwrap()));
@@ -649,7 +788,7 @@ pub fn try_extract_lit_suffix(
     }
 
     let caseless_mode = parsed.extracted.literals_caseless;
-    let (lits, split_idx) = coalesce_lit_prefix(&subs, idx, caseless_mode)?;
+    let (lits, split_idx) = coalesce_lit_prefix_with_limit(&subs, idx, caseless_mode, 1024)?;
     if split_idx >= subs.len() {
         return None;
     }
@@ -681,6 +820,18 @@ pub fn try_extract_lit_suffix(
                     return None;
                 }
             }
+        }
+    }
+
+    if !start_anchored && score_lit_set(&lits, caseless_mode) > 4_000_000 {
+        let mut probe_rm = ReportManager::new();
+        let (_, _, probe_sg) =
+            build_anchored_suffix(parsed.id, flags, rem_hir.clone(), ext, &mut probe_rm)?;
+        if probe_sg
+            .as_ref()
+            .is_some_and(|sg| crate::nfa::mcclellan::determinize_ng_minimized(sg, 4096).is_none())
+        {
+            return None;
         }
     }
 
@@ -798,7 +949,8 @@ pub fn try_extract_leftfix_trigger(
     let mut best: Option<Cand> = None;
 
     for a_start in 1..subs.len() {
-        let Some((lits, a_end)) = coalesce_lit_prefix(&subs, a_start, caseless_mode) else {
+        let Some((lits, a_end)) = coalesce_lit_prefix_with_limit(&subs, a_start, caseless_mode, 1024)
+        else {
             continue;
         };
         let min_l = lits.iter().map(|b| b.len()).min().unwrap_or(0);
@@ -810,6 +962,9 @@ pub fn try_extract_leftfix_trigger(
 
         let relaxed = relax_leading_unanchored_rep(&subs[..a_start]);
         let prefix_hir = Hir::concat(relaxed);
+        if ends_with_boundary_look(&prefix_hir) {
+            continue;
+        }
         let bounded = hir_bounded_max_bytes(&prefix_hir);
 
         let max_win: u32 = match (mode, bounded) {
@@ -923,6 +1078,9 @@ pub fn pack_anchored_dfas(
     let mut max_scratch = 0u32;
     let mut cur_batch: Vec<NgGraph> = Vec::new();
 
+    let is_legacy = builder.automaton_backend() == crate::common::AutomatonBackend::Legacy;
+    let det_cap = if is_legacy { 2048 } else { 4096 };
+
     let flush_batch = |b: &mut BytecodeBuilder,
                        batch: &[NgGraph],
                        hdrs: &mut Vec<AutomatonHeader>,
@@ -934,7 +1092,7 @@ pub fn pack_anchored_dfas(
         merged.vertices[NG_START_DS]
             .succs
             .retain(|&v| v == NG_START_DS);
-        let off = compile_automaton_fast_scan(b, &merged, 2048);
+        let off = compile_automaton_fast_scan(b, &merged, det_cap);
         let h = *b.peek_pod(off);
         *max_sc = (*max_sc).max(h.scratch_bytes as u32);
         hdrs.push(h);
@@ -957,7 +1115,12 @@ pub fn pack_anchored_dfas(
         merged.vertices[NG_START_DS]
             .succs
             .retain(|&v| v == NG_START_DS);
-        if determinize_ng(&merged, 2048).is_some() {
+        let fits = if is_legacy {
+            determinize_ng(&merged, 2048).is_some()
+        } else {
+            crate::nfa::mcclellan::determinize_ng_minimized(&merged, det_cap).is_some()
+        };
+        if fits {
             cur_batch = trial;
         } else {
             flush_batch(builder, &cur_batch, &mut headers, &mut max_scratch);
@@ -976,26 +1139,48 @@ pub fn pack_outfix_dfas(
     let mut headers = Vec::new();
     let mut max_scratch = 0u32;
 
-    let mut indexed: Vec<(usize, bool, bool, (u8, u8, u8), CharReach)> = graphs
+    let http_probs = crate::nfa::hyperflex::http_byte_probs();
+    let is_legacy = builder.automaton_backend() == crate::common::AutomatonBackend::Legacy;
+
+    let mut indexed: Vec<(usize, bool, bool, bool, (u8, u8, u8), CharReach)> = graphs
         .iter()
         .enumerate()
         .map(|(i, g)| {
             let has_anch = !g.vertices[NG_START].succs.is_empty();
             let eod_tail = crate::nfa::find_unanchored_eod_tail_len(g) > 0;
             let raw_req = crate::nfa::find_eod_free_required_accept_byte(g);
-            let rare_req = if raw_req.0 != 0
-                && ((raw_req.1 <= 0x1F && !matches!(raw_req.1, b'\t' | b'\n' | b'\r'))
-                    || raw_req.1 >= 0x7F)
-            {
+            let req_rare_enough = if is_legacy {
+                (raw_req.1 <= 0x1F && !matches!(raw_req.1, b'\t' | b'\n' | b'\r'))
+                    || raw_req.1 >= 0x7F
+            } else {
+                let p = if raw_req.2 != 0 && raw_req.1.is_ascii_alphabetic() {
+                    http_probs[raw_req.1.to_ascii_lowercase() as usize]
+                        + http_probs[raw_req.1.to_ascii_uppercase() as usize]
+                } else {
+                    http_probs[raw_req.1 as usize]
+                };
+                p <= 0.006
+            };
+            let rare_req = if raw_req.0 != 0 && req_rare_enough {
                 raw_req
             } else {
                 (0, 0, 0)
             };
-            (i, has_anch, eod_tail, rare_req, start_ds_exit_reach(g))
+            // Detect single-report DFAs whose accepting states continue matching on subsequent bytes:
+            // keeping them unmerged allows `can_stop_single_rep` to terminate immediately on first hit!
+            let sticky_single_accept = !is_legacy
+                && crate::nfa::find_single_report_plus1(g) != 0
+                && g.vertices.iter().skip(NG_NUM_SPECIALS).any(|v| {
+                    !v.accept_reports.is_empty()
+                        && v.succs.iter().any(|&u| u >= NG_NUM_SPECIALS)
+                        && v.reach.count() >= 64
+                });
+            (i, has_anch, eod_tail, sticky_single_accept, rare_req, start_ds_exit_reach(g))
         })
         .collect();
-    indexed.sort_by_key(|(_, has_anch, eod_tail, req, r)| {
+    indexed.sort_by_key(|(_, has_anch, eod_tail, sticky_acc, req, r)| {
         (
+            *sticky_acc,
             !*eod_tail,
             *has_anch,
             req.0 == 0,
@@ -1008,12 +1193,30 @@ pub fn pack_outfix_dfas(
     let mut cur_batch: Vec<NgGraph> = Vec::new();
     let mut cur_reach = CharReach::empty();
     let mut cur_eod_tail = false;
+    let mut cur_sticky_acc = false;
     let mut cur_req = (0u8, 0u8, 0u8);
 
-    let sheng_cap = if builder.platform().simd_level >= crate::common::SimdLevel::Avx512Vbmi {
+    let simd_level = builder.platform().simd_level;
+    let det_cap = if is_legacy { 2048 } else { 4096 };
+    let sheng_cap = if simd_level >= crate::common::SimdLevel::Avx512Vbmi {
         64usize
     } else {
         16usize
+    };
+
+    let reach_exit_prob = |r: &CharReach| -> f64 {
+        r.iter().map(|b| http_probs[b as usize]).sum()
+    };
+
+    let effective_dfa_cpb = |raw: &crate::nfa::mcclellan::RawDfa, exit_reach: &CharReach| -> f64 {
+        let base = crate::nfa::hyperflex::estimate_hyperflex_cpb(raw, simd_level).unwrap_or(5.0);
+        if raw.unanchored_start > 0 && raw.accels[raw.unanchored_start].is_active() {
+            let p_exit = reach_exit_prob(exit_reach).clamp(0.0, 1.0);
+            let p_cruise = (1.0 - p_exit).powi(24);
+            p_cruise * 0.04 + (1.0 - p_cruise) * base
+        } else {
+            base
+        }
     };
 
     let flush_batch = |b: &mut BytecodeBuilder,
@@ -1024,23 +1227,24 @@ pub fn pack_outfix_dfas(
             return;
         }
         let merged = merge_graphs(batch);
-        let off: Offset<AutomatonHeader> = compile_automaton_fast_scan(b, &merged, 2048);
+        let off: Offset<AutomatonHeader> = compile_automaton_fast_scan(b, &merged, det_cap);
         let h = *b.peek_pod(off);
         *max_sc = (*max_sc).max(h.scratch_bytes as u32);
         hdrs.push(h);
     };
 
-    for (idx, _has_anch, eod_tail, req, g_reach) in indexed {
+    for (idx, _has_anch, eod_tail, sticky_acc, req, g_reach) in indexed {
         let g = &graphs[idx];
         if cur_batch.is_empty() {
             cur_batch.push(g.clone());
             cur_reach = g_reach;
             cur_eod_tail = eod_tail;
+            cur_sticky_acc = sticky_acc;
             cur_req = req;
             continue;
         }
         let combined_reach = cur_reach | g_reach;
-        let req_compatible = if cur_eod_tail != eod_tail {
+        let req_compatible = if cur_sticky_acc || sticky_acc || cur_eod_tail != eod_tail {
             false
         } else if cur_req.0 != 0 || req.0 != 0 {
             cur_req == req
@@ -1057,23 +1261,51 @@ pub fn pack_outfix_dfas(
             cur_reach.count() > 28 && g_reach.count() > 28 && cur_batch.len() < 8
         };
         if reach_ok && cur_batch.len() < 16 {
-            let cur_merged = merge_graphs(&cur_batch);
-            let cur_in_sheng = determinize_ng(&cur_merged, sheng_cap + 1)
-                .is_some_and(|r| r.transitions.len() <= sheng_cap);
-            let mut trial = cur_batch.clone();
-            trial.push(g.clone());
-            let merged = merge_graphs(&trial);
-            let eod_ok = !cur_eod_tail || crate::nfa::find_unanchored_eod_tail_len(&merged) > 0;
-            if eod_ok && let Some(raw) = determinize_ng(&merged, 2048) {
-                let sheng_ok = !cur_in_sheng || raw.transitions.len() <= sheng_cap;
-                let accel_preserved = cur_eod_tail
-                    || raw.transitions.len() <= sheng_cap
-                    || combined_reach.count() > 28
-                    || raw.accels[raw.unanchored_start].is_active();
-                if sheng_ok && accel_preserved {
-                    cur_batch = trial;
-                    cur_reach = combined_reach;
-                    continue;
+            if is_legacy {
+                let cur_merged = merge_graphs(&cur_batch);
+                let cur_in_sheng = determinize_ng(&cur_merged, sheng_cap + 1)
+                    .is_some_and(|r| r.transitions.len() <= sheng_cap);
+                let mut trial = cur_batch.clone();
+                trial.push(g.clone());
+                let merged = merge_graphs(&trial);
+                let eod_ok = !cur_eod_tail || crate::nfa::find_unanchored_eod_tail_len(&merged) > 0;
+                if eod_ok && let Some(raw) = determinize_ng(&merged, 2048) {
+                    let sheng_ok = !cur_in_sheng || raw.transitions.len() <= sheng_cap;
+                    let accel_preserved = cur_eod_tail
+                        || raw.transitions.len() <= sheng_cap
+                        || combined_reach.count() > 28
+                        || raw.accels[raw.unanchored_start].is_active();
+                    if sheng_ok && accel_preserved {
+                        cur_batch = trial;
+                        cur_reach = combined_reach;
+                        continue;
+                    }
+                }
+            } else {
+                let mut trial = cur_batch.clone();
+                trial.push(g.clone());
+                let merged = merge_graphs(&trial);
+                let eod_ok = !cur_eod_tail || crate::nfa::find_unanchored_eod_tail_len(&merged) > 0;
+                if eod_ok
+                    && let Some(trial_raw) =
+                        crate::nfa::mcclellan::determinize_ng_minimized(&merged, det_cap)
+                {
+                    if cur_eod_tail {
+                        cur_batch = trial;
+                        cur_reach = combined_reach;
+                        continue;
+                    }
+                    let cur_merged = merge_graphs(&cur_batch);
+                    let cur_cpb = crate::nfa::mcclellan::determinize_ng_minimized(&cur_merged, det_cap)
+                        .map_or(8.0, |r| effective_dfa_cpb(&r, &cur_reach));
+                    let g_cpb = crate::nfa::mcclellan::determinize_ng_minimized(g, det_cap)
+                        .map_or(8.0, |r| effective_dfa_cpb(&r, &g_reach));
+                    let trial_cpb = effective_dfa_cpb(&trial_raw, &combined_reach);
+                    if trial_cpb + 0.04 < cur_cpb + g_cpb {
+                        cur_batch = trial;
+                        cur_reach = combined_reach;
+                        continue;
+                    }
                 }
             }
         }
@@ -1082,6 +1314,7 @@ pub fn pack_outfix_dfas(
         cur_batch.push(g.clone());
         cur_reach = g_reach;
         cur_eod_tail = eod_tail;
+        cur_sticky_acc = sticky_acc;
         cur_req = req;
     }
     flush_batch(builder, &cur_batch, &mut headers, &mut max_scratch);

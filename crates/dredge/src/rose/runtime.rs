@@ -1,12 +1,13 @@
 use crate::api::ReportDeliverer;
 use crate::common::{
-    AlignedSlab, MmBitLayout, MmBitMut, MmBitView, PACKED_REPORT_EXTERNAL, PackedReport, ReportId,
-    SimdLevel,
+    AlignedSlab, MmBitLayout, MmBitMut, MmBitView, PACKED_REPORT_EXTERNAL,
+    PACKED_REPORT_SOM_LEFT, PackedReport, ReportId, SimdLevel,
 };
 use crate::lit::{collect_sep_hits, exec_hwlm, exec_hwlm_ex};
 use crate::nfa::lbr::{LbrChainHeader, LbrGapState, pack_gap_state, unpack_gap_state};
+use crate::nfa::limex::LazyDfaCache;
 use crate::nfa::{
-    AutomatonHeader, check_dfa_accepts_at_end, exec_automaton, exec_automaton_eod_stateless,
+    AutomatonHeader, check_dfa_accepts_at_end, exec_automaton_cached, exec_automaton_slice_cached,
     init_automaton_state,
 };
 use crate::rose::{
@@ -185,15 +186,47 @@ fn check_contiguous_lookbehind(
     true
 }
 
+#[inline(always)]
+fn can_stop_single_rep(auto: &AutomatonHeader, reports: &[PackedReport]) -> bool {
+    if auto.single_rep_plus1 == 0 {
+        return false;
+    }
+    let rep = &reports[(auto.single_rep_plus1 - 1) as usize];
+    (rep.flags & PACKED_REPORT_EXTERNAL) != 0
+        && (rep.flags & PACKED_REPORT_SOM_LEFT) == 0
+        && rep.ekey != u32::MAX
+        && rep.min_offset == 0
+        && rep.max_offset == u64::MAX
+        && rep.min_length == 0
+        && rep.offset_adjust == 0
+}
+
+#[inline(always)]
+fn is_single_rep_exhausted(
+    auto: &AutomatonHeader,
+    reports: &[PackedReport],
+    ekey_layout: MmBitLayout,
+    exhausted_buf: &[u8],
+) -> bool {
+    if auto.single_rep_plus1 == 0 || ekey_layout.bit_count() == 0 {
+        return false;
+    }
+    let rep = &reports[(auto.single_rep_plus1 - 1) as usize];
+    rep.ekey != u32::MAX && MmBitView::new(ekey_layout, exhausted_buf).contains(rep.ekey)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_block_suffix_once(
     slab: &AlignedSlab,
+    reports: &[PackedReport],
     suf_entry: &SuffixEntry,
-    auto_scratch: &mut [u8],
+    lazy_cache: &mut LazyDfaCache,
     chunk: &[u8],
     start_local: usize,
     level: SimdLevel,
     out_hits: &mut SmallVec<[(ReportId, u64); 4]>,
 ) {
+    let stop_first = can_stop_single_rep(&suf_entry.auto, reports);
     let init_acc = slab.get_slice(suf_entry.init_accept).unwrap();
     for &rep_id in init_acc {
         out_hits.push((rep_id, start_local as u64));
@@ -204,21 +237,37 @@ fn eval_block_suffix_once(
             out_hits.push((rep_id, start_local as u64));
         }
     }
+    if stop_first
+        && out_hits
+            .iter()
+            .any(|&(r, _)| r.0 + 1 == suf_entry.auto.single_rep_plus1)
+    {
+        return;
+    }
     if suf_entry.has_auto != 0 {
-        let rem = if start_local <= chunk.len() {
-            &chunk[start_local..]
+        let (rem, rem_eod) = if start_local <= chunk.len() {
+            let max_end = if suf_entry.max_span == u32::MAX {
+                chunk.len()
+            } else {
+                start_local
+                    .saturating_add(suf_entry.max_span as usize)
+                    .min(chunk.len())
+            };
+            (&chunk[start_local..max_end], max_end == chunk.len())
         } else {
-            &[]
+            (&[][..], true)
         };
-        exec_automaton_eod_stateless(
+        exec_automaton_slice_cached(
             slab,
             &suf_entry.auto,
-            auto_scratch,
+            lazy_cache,
             rem,
+            true,
+            rem_eod,
             level,
             &mut |rep_id, rel_end| {
                 out_hits.push((rep_id, (start_local + rel_end) as u64));
-                true
+                !stop_first
             },
         );
     }
@@ -276,7 +325,7 @@ fn handle_role_hit(
     lbrs: &[LbrChainHeader],
     lbr_mmbit_layout: MmBitLayout,
     state_buf: &mut [u8],
-    auto_scratch: &mut [u8],
+    suf_lazy_caches: &mut [LazyDfaCache],
     lbr_mm_off: usize,
     lbr_mm_end: usize,
     lbr_slot_map: &mut [u32],
@@ -490,10 +539,12 @@ fn handle_role_hit(
             let did_pre_suf =
                 is_eod && base_offset == 0 && role.aux_index != u32::MAX && role.stage_or_win > 64;
             if did_pre_suf {
+                let s_idx = role.aux_index as usize;
                 eval_block_suffix_once(
                     slab,
-                    &suffixes[role.aux_index as usize],
-                    auto_scratch,
+                    reports,
+                    &suffixes[s_idx],
+                    &mut suf_lazy_caches[s_idx],
                     chunk,
                     end_pos + 1,
                     level,
@@ -608,6 +659,7 @@ pub(crate) fn exec_rose_chunk<F>(
     lbr_touched: &mut Vec<u32>,
     raw_hits: &mut Vec<RawChunkHit>,
     spawned_suffixes: &mut Vec<(usize, u32)>,
+    rose_lazy_caches: &mut Vec<LazyDfaCache>,
     auto_scratch: &mut [u8],
     som_scratch: &mut [u64],
     history: &[u8],
@@ -668,6 +720,15 @@ where
         slab.get_slice(rose.som_engines).unwrap()
     };
 
+    let total_lazy_slots = outfixes.len() + suffixes.len() + anch_autos.len();
+    if rose_lazy_caches.len() < total_lazy_slots {
+        rose_lazy_caches.resize_with(total_lazy_slots, LazyDfaCache::default);
+    }
+    let (outfix_lazy_caches, rem_lazy_caches) =
+        rose_lazy_caches[..total_lazy_slots].split_at_mut(outfixes.len());
+    let (suffix_lazy_caches, anch_lazy_caches) =
+        rem_lazy_caches.split_at_mut(suffixes.len());
+
     if lbr_slot_map.len() < lbrs.len() {
         lbr_slot_map.resize(lbrs.len(), u32::MAX);
     }
@@ -709,7 +770,7 @@ where
             None
         };
         let mut sep_hits = SmallVec::<[(usize, ReportId); 16]>::new();
-        collect_sep_hits(slab, sep_hdr, base_offset, chunk, ex_opt, &mut sep_hits);
+        collect_sep_hits(slab, sep_hdr, base_offset, chunk, ex_opt, level, &mut sep_hits);
         for (rel_pos, rep_id) in sep_hits {
             let abs_to = base_offset + (rel_pos as u64) + 1;
             push_ext_hit(raw_hits, &mut seq_counter, rep_id, abs_to, Some(abs_to - 1));
@@ -743,9 +804,10 @@ where
             let slen = act.state_len as usize;
             if suf_entry.has_auto != 0 && slen > 0 {
                 let sbuf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut act.state_words)[..slen];
-                exec_automaton(
+                exec_automaton_cached(
                     slab,
                     &suf_entry.auto,
+                    &mut suffix_lazy_caches[act.suffix_idx as usize],
                     sbuf,
                     auto_scratch,
                     chunk,
@@ -833,7 +895,7 @@ where
                             lbrs,
                             lbr_mmbit_layout,
                             state_buf,
-                            auto_scratch,
+                            suffix_lazy_caches,
                             lbr_mm_off,
                             lbr_mm_end,
                             lbr_slot_map,
@@ -885,7 +947,7 @@ where
                         lbrs,
                         lbr_mmbit_layout,
                         state_buf,
-                        auto_scratch,
+                        suffix_lazy_caches,
                         lbr_mm_off,
                         lbr_mm_end,
                         lbr_slot_map,
@@ -999,18 +1061,35 @@ where
                     pending_zero_eod = true;
                 }
             }
-            if suf_entry.has_auto != 0 {
-                let rem = if start_local <= chunk.len() {
-                    &chunk[start_local..]
+            if suf_entry.has_auto != 0
+                && !is_single_rep_exhausted(
+                    &suf_entry.auto,
+                    reports,
+                    deliverer.ekey_layout,
+                    deliverer.exhausted_buf,
+                )
+            {
+                let stop_first = can_stop_single_rep(&suf_entry.auto, reports);
+                let (rem, rem_is_eod) = if start_local <= chunk.len() {
+                    let max_end = if suf_entry.max_span == u32::MAX {
+                        chunk.len()
+                    } else {
+                        start_local
+                            .saturating_add(suf_entry.max_span as usize)
+                            .min(chunk.len())
+                    };
+                    (&chunk[start_local..max_end], is_eod && max_end == chunk.len())
                 } else {
-                    &[]
+                    (&[][..], is_eod)
                 };
-                if is_eod {
-                    exec_automaton_eod_stateless(
+                if is_eod || (suf_entry.max_span != u32::MAX && rem.len() == suf_entry.max_span as usize) {
+                    exec_automaton_slice_cached(
                         slab,
                         &suf_entry.auto,
-                        auto_scratch,
+                        &mut suffix_lazy_caches[suf_idx as usize],
                         rem,
+                        true,
+                        rem_is_eod,
                         level,
                         &mut |rep_id, rel_end| {
                             push_ext_hit(
@@ -1020,19 +1099,21 @@ where
                                 base_offset + (start_local + rel_end) as u64,
                                 None,
                             );
-                            true
+                            !stop_first
                         },
                     );
                 } else {
                     let slen = suf_entry.auto.state_bytes as usize;
                     let wlen = slen.div_ceil(8);
                     let mut swords = SmallVec::<[u64; 4]>::from_elem(0u64, wlen);
+                    let mut stopped_early = false;
                     {
                         let sbuf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut swords)[..slen];
                         init_automaton_state(slab, &suf_entry.auto, true, sbuf);
-                        exec_automaton(
+                        exec_automaton_cached(
                             slab,
                             &suf_entry.auto,
+                            &mut suffix_lazy_caches[suf_idx as usize],
                             sbuf,
                             auto_scratch,
                             rem,
@@ -1046,9 +1127,18 @@ where
                                     base_offset + (start_local + rel_end) as u64,
                                     None,
                                 );
-                                true
+                                if stop_first {
+                                    stopped_early = true;
+                                    false
+                                } else {
+                                    true
+                                }
                             },
                         );
+                    }
+                    if stopped_early {
+                        swords.fill(0);
+                        pending_zero_eod = false;
                     }
                     let dead = swords.iter().all(|&w| w == 0);
                     if !dead || pending_zero_eod {
@@ -1111,23 +1201,125 @@ where
     }
 
     if !anch_autos.is_empty() {
-        let a_layout = MmBitLayout::new(anch_autos.len() as u32);
-        let m_off = rose.anch_mmbit_off as usize;
-        let m_end = m_off + a_layout.byte_len();
-        let a_view = MmBitView::new(a_layout, &state_buf[m_off..m_end]);
-        if a_view.any() {
-            let active_anch: SmallVec<[u32; 16]> = a_view.iter_ones().collect();
-            for a_idx in active_anch {
-                let mut cur_off = rose.anchored_state_off as usize;
-                for prev_hdr in anch_autos.iter().take(a_idx as usize) {
-                    cur_off = (cur_off + prev_hdr.state_bytes as usize).next_multiple_of(8);
+        if base_offset == 0 && is_eod {
+            for (a_idx, ahdr) in anch_autos.iter().enumerate() {
+                if is_single_rep_exhausted(
+                    ahdr,
+                    reports,
+                    deliverer.ekey_layout,
+                    deliverer.exhausted_buf,
+                ) {
+                    continue;
                 }
-                let ahdr = &anch_autos[a_idx as usize];
-                let slen = ahdr.state_bytes as usize;
-                exec_automaton(
+                let stop_first = can_stop_single_rep(ahdr, reports);
+                exec_automaton_slice_cached(
                     slab,
                     ahdr,
-                    &mut state_buf[cur_off..cur_off + slen],
+                    &mut anch_lazy_caches[a_idx],
+                    chunk,
+                    true,
+                    true,
+                    level,
+                    &mut |rep_id, local_end| {
+                        push_ext_hit(raw_hits, &mut seq_counter, rep_id, local_end as u64, Some(0));
+                        !stop_first
+                    },
+                );
+            }
+        } else {
+            let a_layout = MmBitLayout::new(anch_autos.len() as u32);
+            let m_off = rose.anch_mmbit_off as usize;
+            let m_end = m_off + a_layout.byte_len();
+            let a_view = MmBitView::new(a_layout, &state_buf[m_off..m_end]);
+            if a_view.any() {
+                let active_anch: SmallVec<[u32; 16]> = a_view.iter_ones().collect();
+                for a_idx in active_anch {
+                    let mut cur_off = rose.anchored_state_off as usize;
+                    for prev_hdr in anch_autos.iter().take(a_idx as usize) {
+                        cur_off = (cur_off + prev_hdr.state_bytes as usize).next_multiple_of(8);
+                    }
+                    let ahdr = &anch_autos[a_idx as usize];
+                    let slen = ahdr.state_bytes as usize;
+                    let stop_first = can_stop_single_rep(ahdr, reports);
+                    let mut stopped_early = false;
+                    exec_automaton_cached(
+                        slab,
+                        ahdr,
+                        &mut anch_lazy_caches[a_idx as usize],
+                        &mut state_buf[cur_off..cur_off + slen],
+                        auto_scratch,
+                        chunk,
+                        is_eod,
+                        level,
+                        &mut |rep_id, local_end| {
+                            push_ext_hit(
+                                raw_hits,
+                                &mut seq_counter,
+                                rep_id,
+                                base_offset + local_end as u64,
+                                Some(0),
+                            );
+                            if stop_first {
+                                stopped_early = true;
+                                false
+                            } else {
+                                true
+                            }
+                        },
+                    );
+                    if stopped_early {
+                        state_buf[cur_off..cur_off + slen].fill(0);
+                    }
+                    if state_buf[cur_off..cur_off + slen].iter().all(|&b| b == 0) {
+                        MmBitMut::new(a_layout, &mut state_buf[m_off..m_end]).unset(a_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cur_out_off = rose.outfix_state_off as usize;
+    for (out_idx, out_hdr) in outfixes.iter().enumerate() {
+        let slen = out_hdr.state_bytes as usize;
+        if is_single_rep_exhausted(
+            out_hdr,
+            reports,
+            deliverer.ekey_layout,
+            deliverer.exhausted_buf,
+        ) {
+            cur_out_off = (cur_out_off + slen).next_multiple_of(8);
+            continue;
+        }
+        let stop_first = can_stop_single_rep(out_hdr, reports);
+        if base_offset == 0 && is_eod {
+            exec_automaton_slice_cached(
+                slab,
+                out_hdr,
+                &mut outfix_lazy_caches[out_idx],
+                chunk,
+                true,
+                true,
+                level,
+                &mut |rep_id, local_end| {
+                    push_ext_hit(
+                        raw_hits,
+                        &mut seq_counter,
+                        rep_id,
+                        base_offset + local_end as u64,
+                        None,
+                    );
+                    !stop_first
+                },
+            );
+        } else {
+            let sbuf = &mut state_buf[cur_out_off..cur_out_off + slen];
+            if sbuf.iter().any(|&b| b != 0) || is_eod {
+                let mut stopped_early = false;
+                exec_automaton_cached(
+                    slab,
+                    out_hdr,
+                    &mut outfix_lazy_caches[out_idx],
+                    sbuf,
                     auto_scratch,
                     chunk,
                     is_eod,
@@ -1138,41 +1330,21 @@ where
                             &mut seq_counter,
                             rep_id,
                             base_offset + local_end as u64,
-                            Some(0),
+                            None,
                         );
-                        true
+                        if stop_first {
+                            stopped_early = true;
+                            false
+                        } else {
+                            true
+                        }
                     },
                 );
-                if state_buf[cur_off..cur_off + slen].iter().all(|&b| b == 0) {
-                    MmBitMut::new(a_layout, &mut state_buf[m_off..m_end]).unset(a_idx);
+                if stopped_early {
+                    sbuf.fill(0);
                 }
             }
         }
-    }
-
-    let mut cur_out_off = rose.outfix_state_off as usize;
-    for out_hdr in outfixes {
-        let slen = out_hdr.state_bytes as usize;
-        let sbuf = &mut state_buf[cur_out_off..cur_out_off + slen];
-        exec_automaton(
-            slab,
-            out_hdr,
-            sbuf,
-            auto_scratch,
-            chunk,
-            is_eod,
-            level,
-            &mut |rep_id, local_end| {
-                push_ext_hit(
-                    raw_hits,
-                    &mut seq_counter,
-                    rep_id,
-                    base_offset + local_end as u64,
-                    None,
-                );
-                true
-            },
-        );
         cur_out_off = (cur_out_off + slen).next_multiple_of(8);
     }
 

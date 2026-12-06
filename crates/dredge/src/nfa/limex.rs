@@ -33,7 +33,14 @@ pub struct LimExHeader {
 
 pub fn compile_limex(builder: &mut BytecodeBuilder, ng: &NgGraph) -> Offset<LimExHeader> {
     let state_count = ng.vertices.len() - NG_NUM_SPECIALS;
-    let word_count = state_count.max(1).div_ceil(64);
+    let raw_wc = state_count.max(1).div_ceil(64);
+    let word_count = match raw_wc {
+        1 => 1,
+        2 => 2,
+        3..=4 => 4,
+        5..=8 => 8,
+        _ => raw_wc,
+    };
     let reaches: Vec<CharReach> = ng
         .vertices
         .iter()
@@ -149,15 +156,24 @@ pub fn compile_limex(builder: &mut BytecodeBuilder, ng: &NgGraph) -> Offset<LimE
     };
     let accel_off = builder.push_pod(&accel);
 
+    builder.align_to(64);
     let reach_off = builder.push_slice(&reach_masks);
+    builder.align_to(64);
     let s1_off = builder.push_slice(&shift1_mask);
+    builder.align_to(64);
     let s2_off = builder.push_slice(&shift2_mask);
+    builder.align_to(64);
     let em_off = builder.push_slice(&exception_mask);
     let erb_off = builder.push_slice(&exc_rank_base);
+    builder.align_to(64);
     let esucc_off = builder.push_slice(&exc_succ_masks);
+    builder.align_to(64);
     let anch_off = builder.push_slice(&init_anchored);
+    builder.align_to(64);
     let unanch_off = builder.push_slice(&init_unanchored);
+    builder.align_to(64);
     let acc_off = builder.push_slice(&accept_mask);
+    builder.align_to(64);
     let eod_off = builder.push_slice(&eod_mask);
     let sr_off = builder.push_slice(&state_reports);
     let pool_off = builder.push_slice(&pool);
@@ -194,49 +210,90 @@ pub fn compile_limex(builder: &mut BytecodeBuilder, ng: &NgGraph) -> Offset<LimE
     })
 }
 
-const LAZY_CACHE_MAX_STATES: usize = 1024;
+const LAZY_CACHE_MAX_STATES: usize = 16384;
+const LAZY_OFFSET_MASK: u32 = 0x1FFF_FFFF;
+const LAZY_ACCEPT_FLAG: u32 = 0x4000_0000;
+const LAZY_SPECIAL_FLAG: u32 = 0x8000_0000;
 const UNKNOWN_TRANS: u32 = u32::MAX;
 
 #[derive(Clone, Default)]
 pub struct LazyDfaCache {
     bound_key: (usize, u32),
-    state_map: FxHashMap<(Vec<u64>, Vec<ReportId>, Vec<ReportId>), u32>,
+    state_map: FxHashMap<(Vec<u64>, Vec<ReportId>, Vec<u64>), u32>,
     candidates_by_state: Vec<Vec<u64>>,
     accepts_by_state: Vec<Vec<ReportId>>,
     eods_by_state: Vec<Vec<ReportId>>,
+    eod_entered_by_state: Vec<Vec<u64>>,
     transitions: Vec<u32>,
     anchored_id: u32,
     unanchored_id: u32,
+    accel_active: bool,
 }
 
 impl LazyDfaCache {
-    fn ensure_bound(&mut self, slab: &AlignedSlab, hdr: &LimExHeader, engine_offset: u32) {
+    fn ensure_bound(
+        &mut self,
+        slab: &AlignedSlab,
+        hdr: &LimExHeader,
+        engine_offset: u32,
+        accel_active: bool,
+    ) {
         let key = (slab.as_bytes().as_ptr() as usize, engine_offset);
         if self.bound_key == key && !self.candidates_by_state.is_empty() {
             return;
         }
-        self.reset_with(slab, hdr, key);
+        self.reset_with(slab, hdr, key, accel_active);
     }
 
-    fn reset_with(&mut self, slab: &AlignedSlab, hdr: &LimExHeader, key: (usize, u32)) {
+    fn reset_with(
+        &mut self,
+        slab: &AlignedSlab,
+        hdr: &LimExHeader,
+        key: (usize, u32),
+        accel_active: bool,
+    ) {
         self.bound_key = key;
+        self.accel_active = accel_active;
         self.state_map.clear();
         self.candidates_by_state.clear();
         self.accepts_by_state.clear();
         self.eods_by_state.clear();
+        self.eod_entered_by_state.clear();
         self.transitions.clear();
 
         let wc = hdr.word_count as usize;
         let stride = hdr.classes.stride();
 
         let dead = vec![0u64; wc];
-        self.intern_state(dead, Vec::new(), Vec::new(), stride);
+        self.intern_state(
+            dead,
+            Vec::new(),
+            Vec::new(),
+            vec![0u64; wc],
+            stride,
+            true,
+        );
 
         let unanch = slab.get_slice(hdr.init_unanchored).unwrap().to_vec();
-        self.unanchored_id = self.intern_state(unanch, Vec::new(), Vec::new(), stride);
+        self.unanchored_id = self.intern_state(
+            unanch,
+            Vec::new(),
+            Vec::new(),
+            vec![0u64; wc],
+            stride,
+            accel_active,
+        );
 
         let anch = slab.get_slice(hdr.init_anchored).unwrap().to_vec();
-        self.anchored_id = self.intern_state(anch, Vec::new(), Vec::new(), stride);
+        let anch_special = anch.iter().all(|&w| w == 0);
+        self.anchored_id = self.intern_state(
+            anch,
+            Vec::new(),
+            Vec::new(),
+            vec![0u64; wc],
+            stride,
+            anch_special,
+        );
     }
 
     fn intern_state(
@@ -244,24 +301,35 @@ impl LazyDfaCache {
         cands: Vec<u64>,
         accepts: Vec<ReportId>,
         eods: Vec<ReportId>,
+        eod_entered: Vec<u64>,
         stride: usize,
+        force_special: bool,
     ) -> u32 {
-        let lookup_key = (cands.clone(), accepts.clone(), eods.clone());
+        let lookup_key = (cands.clone(), accepts.clone(), eod_entered.clone());
         if let Some(&id) = self.state_map.get(&lookup_key) {
             return id;
         }
         let idx = self.candidates_by_state.len();
-        let pre_id = (idx * stride) as u32;
-        self.state_map.insert(lookup_key, pre_id);
+        let raw_off = (idx * stride) as u32;
+        let has_acc = !accepts.is_empty();
+        let is_dead = idx == 0 || cands.iter().all(|&w| w == 0);
+        let mut tagged = if is_dead { 0u32 } else { raw_off };
+        if has_acc {
+            tagged |= LAZY_ACCEPT_FLAG | LAZY_SPECIAL_FLAG;
+        } else if is_dead || force_special {
+            tagged |= LAZY_SPECIAL_FLAG;
+        }
+        self.state_map.insert(lookup_key, tagged);
         self.candidates_by_state.push(cands);
         self.accepts_by_state.push(accepts);
         self.eods_by_state.push(eods);
+        self.eod_entered_by_state.push(eod_entered);
         self.transitions
             .resize(self.candidates_by_state.len() * stride, UNKNOWN_TRANS);
         if idx == 0 {
-            self.transitions[0..stride].fill(0);
+            self.transitions[0..stride].fill(LAZY_SPECIAL_FLAG);
         }
-        pre_id
+        tagged
     }
 }
 
@@ -277,55 +345,140 @@ pub fn exec_lazy_dfa_block<F>(
 where
     F: FnMut(ReportId, usize) -> bool,
 {
-    cache.ensure_bound(slab, hdr, engine_offset);
+    exec_lazy_dfa_slice(
+        slab,
+        hdr,
+        engine_offset,
+        cache,
+        buf,
+        true,
+        true,
+        level,
+        on_report,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exec_lazy_dfa_slice<F>(
+    slab: &AlignedSlab,
+    hdr: &LimExHeader,
+    engine_offset: u32,
+    cache: &mut LazyDfaCache,
+    buf: &[u8],
+    anchored_at_zero: bool,
+    is_eod: bool,
+    level: SimdLevel,
+    on_report: &mut F,
+) -> bool
+where
+    F: FnMut(ReportId, usize) -> bool,
+{
+    let accel = slab.get_pod(hdr.unanchored_accel).unwrap();
+    let accel_active = accel.is_active();
+    cache.ensure_bound(slab, hdr, engine_offset, accel_active);
+
     let shift = hdr.classes.stride_shift();
     let stride = hdr.classes.stride();
+    let cls_tbl = &hdr.classes.classes;
     let wc = hdr.word_count as usize;
-    let accel = slab.get_pod(hdr.unanchored_accel).unwrap();
     let acc_mask = slab.get_slice(hdr.accept_mask).unwrap();
     let eod_mask = slab.get_slice(hdr.eod_mask).unwrap();
     let sr_table = slab.get_slice(hdr.state_reports).unwrap();
     let pool = slab.get_slice(hdr.report_pool).unwrap();
 
-    let mut cur_id = cache.anchored_id;
-    let unanch_id = cache.unanchored_id;
+    let mut cur_id = if anchored_at_zero {
+        cache.anchored_id
+    } else {
+        cache.unanchored_id
+    };
+    let mut unanch_id = cache.unanchored_id;
     let mut pos = 0usize;
+    let mut min_accel_offset = 0usize;
     let len = buf.len();
-    let mut next_cands = vec![0u64; wc];
-    let mut entered = vec![0u64; wc];
+    let mut next_cands = smallvec::SmallVec::<[u64; 16]>::new();
+    let mut entered = smallvec::SmallVec::<[u64; 16]>::new();
 
     while pos < len {
-        if cur_id == 0 {
-            return true;
-        }
-        if cur_id == unanch_id && accel.is_active() {
-            pos = accel.accelerate(buf, pos, level);
+        // Fast 4-byte unrolled loop for normal (non-dead, non-accel, non-accept) transitions!
+        if (cur_id as i32) >= 0 && pos + 4 <= len {
+            let trans = cache.transitions.as_slice();
+            while pos + 4 <= len && (cur_id as i32) >= 0 {
+                unsafe {
+                    let c0 = *cls_tbl.get_unchecked(*buf.get_unchecked(pos) as usize) as usize;
+                    let n0 = *trans.get_unchecked((cur_id as usize) + c0);
+                    if (n0 as i32) < 0 {
+                        break;
+                    }
+                    let c1 = *cls_tbl.get_unchecked(*buf.get_unchecked(pos + 1) as usize) as usize;
+                    let n1 = *trans.get_unchecked((n0 as usize) + c1);
+                    if (n1 as i32) < 0 {
+                        cur_id = n0;
+                        pos += 1;
+                        break;
+                    }
+                    let c2 = *cls_tbl.get_unchecked(*buf.get_unchecked(pos + 2) as usize) as usize;
+                    let n2 = *trans.get_unchecked((n1 as usize) + c2);
+                    if (n2 as i32) < 0 {
+                        cur_id = n1;
+                        pos += 2;
+                        break;
+                    }
+                    let c3 = *cls_tbl.get_unchecked(*buf.get_unchecked(pos + 3) as usize) as usize;
+                    let n3 = *trans.get_unchecked((n2 as usize) + c3);
+                    if (n3 as i32) < 0 {
+                        cur_id = n2;
+                        pos += 3;
+                        break;
+                    }
+                    cur_id = n3;
+                    pos += 4;
+                }
+            }
             if pos >= len {
                 break;
             }
         }
 
-        let cls = hdr.classes.classify(buf[pos]);
-        let mut next_id = cache.transitions[cur_id as usize + cls];
-        if next_id == UNKNOWN_TRANS {
-            if cache.candidates_by_state.len() >= LAZY_CACHE_MAX_STATES {
-                let cur_idx = (cur_id >> shift) as usize;
-                let mut cur_cands = cache.candidates_by_state[cur_idx].clone();
-                let mut scratch_next = vec![0u64; wc];
-                return exec_limex_from_offset(
-                    slab,
-                    hdr,
-                    &mut cur_cands,
-                    &mut scratch_next,
-                    &mut entered,
-                    buf,
-                    pos,
-                    true,
-                    level,
-                    on_report,
-                );
+        let cur_off = cur_id & LAZY_OFFSET_MASK;
+        if cur_off == 0 {
+            return true;
+        }
+        if accel_active && cur_id == unanch_id && pos >= min_accel_offset && pos + 16 <= len {
+            let new_pos = accel.accelerate(buf, pos, level);
+            min_accel_offset = if new_pos < pos + 4 {
+                new_pos + 32
+            } else {
+                new_pos + 4
+            };
+            pos = new_pos;
+            if pos >= len {
+                break;
             }
-            let cur_idx = (cur_id >> shift) as usize;
+        }
+
+        let cls = unsafe { *cls_tbl.get_unchecked(*buf.get_unchecked(pos) as usize) } as usize;
+        let mut next_id = unsafe { *cache.transitions.get_unchecked(cur_off as usize + cls) };
+        if next_id == UNKNOWN_TRANS {
+            if next_cands.len() < wc {
+                next_cands.resize(wc, 0);
+                entered.resize(wc, 0);
+            }
+            let mut cur_idx = (cur_off >> shift) as usize;
+            if cache.candidates_by_state.len() >= LAZY_CACHE_MAX_STATES {
+                let saved_cands = cache.candidates_by_state[cur_idx].clone();
+                let key = cache.bound_key;
+                cache.reset_with(slab, hdr, key, accel_active);
+                unanch_id = cache.unanchored_id;
+                cur_id = cache.intern_state(
+                    saved_cands,
+                    Vec::new(),
+                    Vec::new(),
+                    vec![0u64; wc],
+                    stride,
+                    false,
+                );
+                cur_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
+            }
             step_limex_words(
                 slab,
                 hdr,
@@ -337,6 +490,7 @@ where
 
             let mut acc_list = Vec::new();
             let mut eod_list = Vec::new();
+            let mut eod_ent = vec![0u64; wc];
             for w in 0..wc {
                 let mut ab = entered[w] & acc_mask[w];
                 while ab != 0 {
@@ -346,7 +500,9 @@ where
                     let st = sr.accept_start as usize;
                     acc_list.extend_from_slice(&pool[st..st + sr.accept_len as usize]);
                 }
-                let mut eb = entered[w] & eod_mask[w];
+                let eb_raw = entered[w] & eod_mask[w];
+                eod_ent[w] = eb_raw;
+                let mut eb = eb_raw;
                 while eb != 0 {
                     let bit = eb.trailing_zeros() as usize;
                     eb &= eb - 1;
@@ -360,24 +516,287 @@ where
             eod_list.sort_unstable();
             eod_list.dedup();
 
-            next_id = cache.intern_state(next_cands.clone(), acc_list, eod_list, stride);
-            cache.transitions[cur_id as usize + cls] = next_id;
+            next_id = cache.intern_state(
+                next_cands.to_vec(),
+                acc_list,
+                eod_list,
+                eod_ent,
+                stride,
+                false,
+            );
+            let write_off = (cur_id & LAZY_OFFSET_MASK) as usize;
+            cache.transitions[write_off + cls] = next_id;
         }
 
         cur_id = next_id;
         pos += 1;
-        let next_idx = (cur_id >> shift) as usize;
-        for &rep in &cache.accepts_by_state[next_idx] {
-            if !on_report(rep, pos) {
-                return false;
+        if (cur_id & LAZY_ACCEPT_FLAG) != 0 {
+            let next_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
+            let accepts = unsafe { cache.accepts_by_state.get_unchecked(next_idx) };
+            for &rep in accepts {
+                if !on_report(rep, pos) {
+                    return false;
+                }
             }
         }
     }
 
-    let final_idx = (cur_id >> shift) as usize;
-    for &rep in &cache.eods_by_state[final_idx] {
-        if !on_report(rep, len) {
-            return false;
+    if is_eod {
+        let final_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
+        for &rep in &cache.eods_by_state[final_idx] {
+            if !on_report(rep, len) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exec_lazy_dfa_stream<F>(
+    slab: &AlignedSlab,
+    hdr: &LimExHeader,
+    engine_offset: u32,
+    cache: &mut LazyDfaCache,
+    state_candidates: &mut [u64],
+    prev_entered: &mut [u64],
+    scratch_next: &mut [u64],
+    scratch_entered: &mut [u64],
+    buf: &[u8],
+    is_eod: bool,
+    level: SimdLevel,
+    on_report: &mut F,
+) -> bool
+where
+    F: FnMut(ReportId, usize) -> bool,
+{
+    let _ = (scratch_next, scratch_entered);
+    let wc = hdr.word_count as usize;
+    let eod_mask = slab.get_slice(hdr.eod_mask).unwrap();
+    let sr_table = slab.get_slice(hdr.state_reports).unwrap();
+    let pool = slab.get_slice(hdr.report_pool).unwrap();
+
+    if buf.is_empty() {
+        if is_eod {
+            for w in 0..wc {
+                let mut eod_bits = prev_entered[w] & eod_mask[w];
+                while eod_bits != 0 {
+                    let bit = eod_bits.trailing_zeros() as usize;
+                    eod_bits &= eod_bits - 1;
+                    let sr = sr_table[w * 64 + bit];
+                    let st = sr.eod_start as usize;
+                    for &rep in &pool[st..st + sr.eod_len as usize] {
+                        if !on_report(rep, 0) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    if state_candidates.iter().all(|&w| w == 0) {
+        prev_entered.fill(0);
+        return true;
+    }
+
+    let accel = slab.get_pod(hdr.unanchored_accel).unwrap();
+    let accel_active = accel.is_active();
+    cache.ensure_bound(slab, hdr, engine_offset, accel_active);
+
+    let shift = hdr.classes.stride_shift();
+    let stride = hdr.classes.stride();
+    let cls_tbl = &hdr.classes.classes;
+    let unanch = slab.get_slice(hdr.init_unanchored).unwrap();
+    let anch = slab.get_slice(hdr.init_anchored).unwrap();
+    let acc_mask = slab.get_slice(hdr.accept_mask).unwrap();
+
+    let mut cur_id = if state_candidates == unanch {
+        cache.unanchored_id
+    } else if state_candidates == anch {
+        cache.anchored_id
+    } else {
+        if cache.candidates_by_state.len() >= LAZY_CACHE_MAX_STATES {
+            let key = cache.bound_key;
+            cache.reset_with(slab, hdr, key, accel_active);
+        }
+        cache.intern_state(
+            state_candidates.to_vec(),
+            Vec::new(),
+            Vec::new(),
+            vec![0u64; wc],
+            stride,
+            false,
+        )
+    };
+
+    let mut unanch_id = cache.unanchored_id;
+    let mut pos = 0usize;
+    let mut min_accel_offset = 0usize;
+    let len = buf.len();
+    let mut next_cands = smallvec::SmallVec::<[u64; 16]>::new();
+    let mut entered = smallvec::SmallVec::<[u64; 16]>::new();
+
+    while pos < len {
+        if (cur_id as i32) >= 0 && pos + 4 <= len {
+            let trans = cache.transitions.as_slice();
+            while pos + 4 <= len && (cur_id as i32) >= 0 {
+                unsafe {
+                    let c0 = *cls_tbl.get_unchecked(*buf.get_unchecked(pos) as usize) as usize;
+                    let n0 = *trans.get_unchecked((cur_id as usize) + c0);
+                    if (n0 as i32) < 0 {
+                        break;
+                    }
+                    let c1 = *cls_tbl.get_unchecked(*buf.get_unchecked(pos + 1) as usize) as usize;
+                    let n1 = *trans.get_unchecked((n0 as usize) + c1);
+                    if (n1 as i32) < 0 {
+                        cur_id = n0;
+                        pos += 1;
+                        break;
+                    }
+                    let c2 = *cls_tbl.get_unchecked(*buf.get_unchecked(pos + 2) as usize) as usize;
+                    let n2 = *trans.get_unchecked((n1 as usize) + c2);
+                    if (n2 as i32) < 0 {
+                        cur_id = n1;
+                        pos += 2;
+                        break;
+                    }
+                    let c3 = *cls_tbl.get_unchecked(*buf.get_unchecked(pos + 3) as usize) as usize;
+                    let n3 = *trans.get_unchecked((n2 as usize) + c3);
+                    if (n3 as i32) < 0 {
+                        cur_id = n2;
+                        pos += 3;
+                        break;
+                    }
+                    cur_id = n3;
+                    pos += 4;
+                }
+            }
+            if pos >= len {
+                break;
+            }
+        }
+
+        let cur_off = cur_id & LAZY_OFFSET_MASK;
+        if cur_off == 0 {
+            state_candidates.fill(0);
+            prev_entered.fill(0);
+            return true;
+        }
+        if accel_active && cur_id == unanch_id && pos >= min_accel_offset && pos + 16 <= len {
+            let jumped = accel.accelerate(buf, pos, level);
+            min_accel_offset = if jumped < pos + 4 {
+                jumped + 32
+            } else {
+                jumped + 4
+            };
+            if jumped > pos {
+                pos = jumped;
+                if pos >= len {
+                    state_candidates.copy_from_slice(unanch);
+                    prev_entered.fill(0);
+                    return true;
+                }
+            }
+        }
+
+        let cls = unsafe { *cls_tbl.get_unchecked(*buf.get_unchecked(pos) as usize) } as usize;
+        let mut next_id = unsafe { *cache.transitions.get_unchecked(cur_off as usize + cls) };
+        if next_id == UNKNOWN_TRANS {
+            if next_cands.len() < wc {
+                next_cands.resize(wc, 0);
+                entered.resize(wc, 0);
+            }
+            let mut cur_idx = (cur_off >> shift) as usize;
+            if cache.candidates_by_state.len() >= LAZY_CACHE_MAX_STATES {
+                let saved_cands = cache.candidates_by_state[cur_idx].clone();
+                let key = cache.bound_key;
+                cache.reset_with(slab, hdr, key, accel_active);
+                unanch_id = cache.unanchored_id;
+                cur_id = cache.intern_state(
+                    saved_cands,
+                    Vec::new(),
+                    Vec::new(),
+                    vec![0u64; wc],
+                    stride,
+                    false,
+                );
+                cur_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
+            }
+            step_limex_words(
+                slab,
+                hdr,
+                &cache.candidates_by_state[cur_idx],
+                cls,
+                &mut next_cands,
+                &mut entered,
+            );
+
+            let mut acc_list = Vec::new();
+            let mut eod_list = Vec::new();
+            let mut eod_ent = vec![0u64; wc];
+            for w in 0..wc {
+                let mut ab = entered[w] & acc_mask[w];
+                while ab != 0 {
+                    let bit = ab.trailing_zeros() as usize;
+                    ab &= ab - 1;
+                    let sr = sr_table[w * 64 + bit];
+                    let st = sr.accept_start as usize;
+                    acc_list.extend_from_slice(&pool[st..st + sr.accept_len as usize]);
+                }
+                let eb_raw = entered[w] & eod_mask[w];
+                eod_ent[w] = eb_raw;
+                let mut eb = eb_raw;
+                while eb != 0 {
+                    let bit = eb.trailing_zeros() as usize;
+                    eb &= eb - 1;
+                    let sr = sr_table[w * 64 + bit];
+                    let st = sr.eod_start as usize;
+                    eod_list.extend_from_slice(&pool[st..st + sr.eod_len as usize]);
+                }
+            }
+            acc_list.sort_unstable();
+            acc_list.dedup();
+            eod_list.sort_unstable();
+            eod_list.dedup();
+
+            next_id = cache.intern_state(
+                next_cands.to_vec(),
+                acc_list,
+                eod_list,
+                eod_ent,
+                stride,
+                false,
+            );
+            let write_off = (cur_id & LAZY_OFFSET_MASK) as usize;
+            cache.transitions[write_off + cls] = next_id;
+        }
+
+        cur_id = next_id;
+        pos += 1;
+        if (cur_id & LAZY_ACCEPT_FLAG) != 0 {
+            let next_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
+            let accepts = unsafe { cache.accepts_by_state.get_unchecked(next_idx) };
+            for &rep in accepts {
+                if !on_report(rep, pos) {
+                    state_candidates.copy_from_slice(&cache.candidates_by_state[next_idx]);
+                    prev_entered.copy_from_slice(&cache.eod_entered_by_state[next_idx]);
+                    return false;
+                }
+            }
+        }
+    }
+
+    let final_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
+    state_candidates.copy_from_slice(&cache.candidates_by_state[final_idx]);
+    prev_entered.copy_from_slice(&cache.eod_entered_by_state[final_idx]);
+
+    if is_eod {
+        for &rep in &cache.eods_by_state[final_idx] {
+            if !on_report(rep, len) {
+                return false;
+            }
         }
     }
     true
@@ -572,6 +991,88 @@ where
         return true;
     }
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        if wc == 2 && level >= SimdLevel::Sse42 {
+            return unsafe {
+                exec_limex_128_sse42(
+                    hdr,
+                    reach,
+                    shift1,
+                    shift2,
+                    exc_mask,
+                    exc_rank_base,
+                    exc_succs,
+                    unanch,
+                    acc_mask,
+                    eod_mask,
+                    sr_table,
+                    pool,
+                    accel,
+                    state_candidates,
+                    scratch_entered,
+                    buf,
+                    pos,
+                    is_eod,
+                    level,
+                    on_report,
+                )
+            };
+        }
+        if wc == 4 && level >= SimdLevel::Avx2 {
+            return unsafe {
+                exec_limex_256_avx2(
+                    hdr,
+                    reach,
+                    shift1,
+                    shift2,
+                    exc_mask,
+                    exc_rank_base,
+                    exc_succs,
+                    unanch,
+                    acc_mask,
+                    eod_mask,
+                    sr_table,
+                    pool,
+                    accel,
+                    state_candidates,
+                    scratch_entered,
+                    buf,
+                    pos,
+                    is_eod,
+                    level,
+                    on_report,
+                )
+            };
+        }
+        if wc == 8 && level >= SimdLevel::Avx512Bw {
+            return unsafe {
+                exec_limex_512_avx512(
+                    hdr,
+                    reach,
+                    shift1,
+                    shift2,
+                    exc_mask,
+                    exc_rank_base,
+                    exc_succs,
+                    unanch,
+                    acc_mask,
+                    eod_mask,
+                    sr_table,
+                    pool,
+                    accel,
+                    state_candidates,
+                    scratch_entered,
+                    buf,
+                    pos,
+                    is_eod,
+                    level,
+                    on_report,
+                )
+            };
+        }
+    }
+
     let _ = exc_rank_base;
     while pos < len {
         if state_candidates.iter().all(|&w| w == 0) {
@@ -705,4 +1206,499 @@ pub fn check_limex_accepts_at_end(
         }
     }
     false
+}
+
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_limex_128_sse42<F>(
+    hdr: &LimExHeader,
+    reach: &[u64],
+    shift1: &[u64],
+    shift2: &[u64],
+    exc_mask: &[u64],
+    exc_rank_base: &[u32],
+    exc_succs: &[u64],
+    unanch: &[u64],
+    acc_mask: &[u64],
+    eod_mask: &[u64],
+    sr_table: &[StateReportRange],
+    pool: &[ReportId],
+    accel: &AccelScheme,
+    state_candidates: &mut [u64],
+    scratch_entered: &mut [u64],
+    buf: &[u8],
+    mut pos: usize,
+    is_eod: bool,
+    level: SimdLevel,
+    on_report: &mut F,
+) -> bool
+where
+    F: FnMut(ReportId, usize) -> bool,
+{
+    use core::arch::x86_64::*;
+
+    let len = buf.len();
+    let u_vec = unsafe { _mm_loadu_si128(unanch.as_ptr() as *const __m128i) };
+    let s1_vec = unsafe { _mm_loadu_si128(shift1.as_ptr() as *const __m128i) };
+    let s2_vec = unsafe { _mm_loadu_si128(shift2.as_ptr() as *const __m128i) };
+    let em_vec = unsafe { _mm_loadu_si128(exc_mask.as_ptr() as *const __m128i) };
+    let am_vec = unsafe { _mm_loadu_si128(acc_mask.as_ptr() as *const __m128i) };
+    let ones = _mm_set1_epi8(-1);
+
+    let mut cand = unsafe { _mm_loadu_si128(state_candidates.as_ptr() as *const __m128i) };
+    let mut ent = unsafe { _mm_loadu_si128(scratch_entered.as_ptr() as *const __m128i) };
+    let accel_active = accel.is_active();
+    let reach_ptr = reach.as_ptr();
+    let exc_succ_ptr = exc_succs.as_ptr();
+
+    while pos < len {
+        if _mm_testz_si128(cand, ones) != 0 {
+            unsafe {
+                _mm_storeu_si128(state_candidates.as_mut_ptr() as *mut __m128i, cand);
+                _mm_storeu_si128(scratch_entered.as_mut_ptr() as *mut __m128i, ent);
+            }
+            return true;
+        }
+        if accel_active && _mm_testz_si128(_mm_xor_si128(cand, u_vec), ones) != 0 {
+            let jumped = accel.accelerate(buf, pos, level);
+            if jumped > pos {
+                ent = _mm_setzero_si128();
+                pos = jumped;
+                if pos >= len {
+                    break;
+                }
+            }
+        }
+
+        let cls = hdr.classes.classify(unsafe { *buf.get_unchecked(pos) });
+        let r_vec = unsafe { _mm_loadu_si128(reach_ptr.add(cls * 2) as *const __m128i) };
+        ent = _mm_and_si128(cand, r_vec);
+
+        let m1 = _mm_and_si128(ent, s1_vec);
+        let shl1 = _mm_or_si128(
+            _mm_slli_epi64(m1, 1),
+            _mm_srli_epi64(_mm_bslli_si128(m1, 8), 63),
+        );
+        let m2 = _mm_and_si128(ent, s2_vec);
+        let shl2 = _mm_or_si128(
+            _mm_slli_epi64(m2, 2),
+            _mm_srli_epi64(_mm_bslli_si128(m2, 8), 62),
+        );
+        let mut nxt = _mm_or_si128(u_vec, _mm_or_si128(shl1, shl2));
+
+        if _mm_testz_si128(ent, em_vec) == 0 {
+            let mut ex_arr = [0u64; 2];
+            unsafe {
+                _mm_storeu_si128(ex_arr.as_mut_ptr() as *mut __m128i, _mm_and_si128(ent, em_vec));
+            }
+            for w in 0..2usize {
+                let mut bits = ex_arr[w];
+                if bits != 0 {
+                    let ew = exc_mask[w];
+                    let base = exc_rank_base[w];
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        let rank = (base + (ew & ((1u64 << bit) - 1)).count_ones()) as usize;
+                        let succ =
+                            unsafe { _mm_loadu_si128(exc_succ_ptr.add(rank * 2) as *const __m128i) };
+                        nxt = _mm_or_si128(nxt, succ);
+                    }
+                }
+            }
+        }
+
+        cand = nxt;
+        pos += 1;
+
+        if _mm_testz_si128(ent, am_vec) == 0 {
+            let mut acc_arr = [0u64; 2];
+            unsafe {
+                _mm_storeu_si128(
+                    acc_arr.as_mut_ptr() as *mut __m128i,
+                    _mm_and_si128(ent, am_vec),
+                );
+            }
+            for (w, &fword) in acc_arr.iter().enumerate() {
+                let mut firing = fword;
+                while firing != 0 {
+                    let bit = firing.trailing_zeros() as usize;
+                    firing &= firing - 1;
+                    let sr = sr_table[w * 64 + bit];
+                    let start = sr.accept_start as usize;
+                    for &rep in &pool[start..start + sr.accept_len as usize] {
+                        if !on_report(rep, pos) {
+                            unsafe {
+                                _mm_storeu_si128(
+                                    state_candidates.as_mut_ptr() as *mut __m128i,
+                                    cand,
+                                );
+                                _mm_storeu_si128(
+                                    scratch_entered.as_mut_ptr() as *mut __m128i,
+                                    ent,
+                                );
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        _mm_storeu_si128(state_candidates.as_mut_ptr() as *mut __m128i, cand);
+        _mm_storeu_si128(scratch_entered.as_mut_ptr() as *mut __m128i, ent);
+    }
+    if is_eod {
+        for w in 0..2usize {
+            let mut eod_bits = scratch_entered[w] & eod_mask[w];
+            while eod_bits != 0 {
+                let bit = eod_bits.trailing_zeros() as usize;
+                eod_bits &= eod_bits - 1;
+                let sr = sr_table[w * 64 + bit];
+                let start = sr.eod_start as usize;
+                for &rep in &pool[start..start + sr.eod_len as usize] {
+                    if !on_report(rep, len) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_limex_256_avx2<F>(
+    hdr: &LimExHeader,
+    reach: &[u64],
+    shift1: &[u64],
+    shift2: &[u64],
+    exc_mask: &[u64],
+    exc_rank_base: &[u32],
+    exc_succs: &[u64],
+    unanch: &[u64],
+    acc_mask: &[u64],
+    eod_mask: &[u64],
+    sr_table: &[StateReportRange],
+    pool: &[ReportId],
+    accel: &AccelScheme,
+    state_candidates: &mut [u64],
+    scratch_entered: &mut [u64],
+    buf: &[u8],
+    mut pos: usize,
+    is_eod: bool,
+    level: SimdLevel,
+    on_report: &mut F,
+) -> bool
+where
+    F: FnMut(ReportId, usize) -> bool,
+{
+    use core::arch::x86_64::*;
+
+    let len = buf.len();
+    let zero = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi8(-1);
+    let u_vec = unsafe { _mm256_loadu_si256(unanch.as_ptr() as *const __m256i) };
+    let s1_vec = unsafe { _mm256_loadu_si256(shift1.as_ptr() as *const __m256i) };
+    let s2_vec = unsafe { _mm256_loadu_si256(shift2.as_ptr() as *const __m256i) };
+    let em_vec = unsafe { _mm256_loadu_si256(exc_mask.as_ptr() as *const __m256i) };
+    let am_vec = unsafe { _mm256_loadu_si256(acc_mask.as_ptr() as *const __m256i) };
+
+    let mut cand = unsafe { _mm256_loadu_si256(state_candidates.as_ptr() as *const __m256i) };
+    let mut ent = unsafe { _mm256_loadu_si256(scratch_entered.as_ptr() as *const __m256i) };
+    let accel_active = accel.is_active();
+    let reach_ptr = reach.as_ptr();
+    let exc_succ_ptr = exc_succs.as_ptr();
+
+    while pos < len {
+        if _mm256_testz_si256(cand, ones) != 0 {
+            unsafe {
+                _mm256_storeu_si256(state_candidates.as_mut_ptr() as *mut __m256i, cand);
+                _mm256_storeu_si256(scratch_entered.as_mut_ptr() as *mut __m256i, ent);
+            }
+            return true;
+        }
+        if accel_active && _mm256_testz_si256(_mm256_xor_si256(cand, u_vec), ones) != 0 {
+            let jumped = accel.accelerate(buf, pos, level);
+            if jumped > pos {
+                ent = zero;
+                pos = jumped;
+                if pos >= len {
+                    break;
+                }
+            }
+        }
+
+        let cls = hdr.classes.classify(unsafe { *buf.get_unchecked(pos) });
+        let r_vec = unsafe { _mm256_loadu_si256(reach_ptr.add(cls * 4) as *const __m256i) };
+        ent = _mm256_and_si256(cand, r_vec);
+
+        let m1 = _mm256_and_si256(ent, s1_vec);
+        let prev1 = _mm256_blend_epi32(zero, _mm256_permute4x64_epi64(m1, 0x93), 0xFC);
+        let shl1 = _mm256_or_si256(_mm256_slli_epi64(m1, 1), _mm256_srli_epi64(prev1, 63));
+
+        let m2 = _mm256_and_si256(ent, s2_vec);
+        let prev2 = _mm256_blend_epi32(zero, _mm256_permute4x64_epi64(m2, 0x93), 0xFC);
+        let shl2 = _mm256_or_si256(_mm256_slli_epi64(m2, 2), _mm256_srli_epi64(prev2, 62));
+
+        let mut nxt = _mm256_or_si256(u_vec, _mm256_or_si256(shl1, shl2));
+
+        if _mm256_testz_si256(ent, em_vec) == 0 {
+            let mut ex_arr = [0u64; 4];
+            unsafe {
+                _mm256_storeu_si256(
+                    ex_arr.as_mut_ptr() as *mut __m256i,
+                    _mm256_and_si256(ent, em_vec),
+                );
+            }
+            for w in 0..4usize {
+                let mut bits = ex_arr[w];
+                if bits != 0 {
+                    let ew = exc_mask[w];
+                    let base = exc_rank_base[w];
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros();
+                        bits &= bits - 1;
+                        let rank = (base + (ew & ((1u64 << bit) - 1)).count_ones()) as usize;
+                        let succ = unsafe {
+                            _mm256_loadu_si256(exc_succ_ptr.add(rank * 4) as *const __m256i)
+                        };
+                        nxt = _mm256_or_si256(nxt, succ);
+                    }
+                }
+            }
+        }
+
+        cand = nxt;
+        pos += 1;
+
+        if _mm256_testz_si256(ent, am_vec) == 0 {
+            let mut acc_arr = [0u64; 4];
+            unsafe {
+                _mm256_storeu_si256(
+                    acc_arr.as_mut_ptr() as *mut __m256i,
+                    _mm256_and_si256(ent, am_vec),
+                );
+            }
+            for (w, &fword) in acc_arr.iter().enumerate() {
+                let mut firing = fword;
+                while firing != 0 {
+                    let bit = firing.trailing_zeros() as usize;
+                    firing &= firing - 1;
+                    let sr = sr_table[w * 64 + bit];
+                    let start = sr.accept_start as usize;
+                    for &rep in &pool[start..start + sr.accept_len as usize] {
+                        if !on_report(rep, pos) {
+                            unsafe {
+                                _mm256_storeu_si256(
+                                    state_candidates.as_mut_ptr() as *mut __m256i,
+                                    cand,
+                                );
+                                _mm256_storeu_si256(
+                                    scratch_entered.as_mut_ptr() as *mut __m256i,
+                                    ent,
+                                );
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        _mm256_storeu_si256(state_candidates.as_mut_ptr() as *mut __m256i, cand);
+        _mm256_storeu_si256(scratch_entered.as_mut_ptr() as *mut __m256i, ent);
+    }
+    if is_eod {
+        for w in 0..4usize {
+            let mut eod_bits = scratch_entered[w] & eod_mask[w];
+            while eod_bits != 0 {
+                let bit = eod_bits.trailing_zeros() as usize;
+                eod_bits &= eod_bits - 1;
+                let sr = sr_table[w * 64 + bit];
+                let start = sr.eod_start as usize;
+                for &rep in &pool[start..start + sr.eod_len as usize] {
+                    if !on_report(rep, len) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_limex_512_avx512<F>(
+    hdr: &LimExHeader,
+    reach: &[u64],
+    shift1: &[u64],
+    shift2: &[u64],
+    exc_mask: &[u64],
+    exc_rank_base: &[u32],
+    exc_succs: &[u64],
+    unanch: &[u64],
+    acc_mask: &[u64],
+    eod_mask: &[u64],
+    sr_table: &[StateReportRange],
+    pool: &[ReportId],
+    accel: &AccelScheme,
+    state_candidates: &mut [u64],
+    scratch_entered: &mut [u64],
+    buf: &[u8],
+    mut pos: usize,
+    is_eod: bool,
+    level: SimdLevel,
+    on_report: &mut F,
+) -> bool
+where
+    F: FnMut(ReportId, usize) -> bool,
+{
+    use core::arch::x86_64::*;
+
+    let len = buf.len();
+    let zero = _mm512_setzero_si512();
+    let u_vec = unsafe { _mm512_loadu_si512(unanch.as_ptr() as *const __m512i) };
+    let s1_vec = unsafe { _mm512_loadu_si512(shift1.as_ptr() as *const __m512i) };
+    let s2_vec = unsafe { _mm512_loadu_si512(shift2.as_ptr() as *const __m512i) };
+    let em_vec = unsafe { _mm512_loadu_si512(exc_mask.as_ptr() as *const __m512i) };
+    let am_vec = unsafe { _mm512_loadu_si512(acc_mask.as_ptr() as *const __m512i) };
+
+    let mut cand = unsafe { _mm512_loadu_si512(state_candidates.as_ptr() as *const __m512i) };
+    let mut ent = unsafe { _mm512_loadu_si512(scratch_entered.as_ptr() as *const __m512i) };
+    let accel_active = accel.is_active();
+    let reach_ptr = reach.as_ptr();
+    let exc_succ_ptr = exc_succs.as_ptr();
+
+    while pos < len {
+        if _mm512_test_epi64_mask(cand, cand) == 0 {
+            unsafe {
+                _mm512_storeu_si512(state_candidates.as_mut_ptr() as *mut __m512i, cand);
+                _mm512_storeu_si512(scratch_entered.as_mut_ptr() as *mut __m512i, ent);
+            }
+            return true;
+        }
+        if accel_active && _mm512_cmpeq_epi64_mask(cand, u_vec) == 0xFF {
+            let jumped = accel.accelerate(buf, pos, level);
+            if jumped > pos {
+                ent = zero;
+                pos = jumped;
+                if pos >= len {
+                    break;
+                }
+            }
+        }
+
+        let cls = hdr.classes.classify(unsafe { *buf.get_unchecked(pos) });
+        let r_vec = unsafe { _mm512_loadu_si512(reach_ptr.add(cls * 8) as *const __m512i) };
+        ent = _mm512_and_si512(cand, r_vec);
+
+        let m1 = _mm512_and_si512(ent, s1_vec);
+        let prev1 = _mm512_alignr_epi64(m1, zero, 7);
+        let shl1 = _mm512_or_si512(_mm512_slli_epi64(m1, 1), _mm512_srli_epi64(prev1, 63));
+
+        let m2 = _mm512_and_si512(ent, s2_vec);
+        let prev2 = _mm512_alignr_epi64(m2, zero, 7);
+        let shl2 = _mm512_or_si512(_mm512_slli_epi64(m2, 2), _mm512_srli_epi64(prev2, 62));
+
+        let mut nxt = _mm512_or_si512(u_vec, _mm512_or_si512(shl1, shl2));
+
+        let mut exc_lanes = _mm512_test_epi64_mask(ent, em_vec);
+        if exc_lanes != 0 {
+            let mut ex_arr = [0u64; 8];
+            unsafe {
+                _mm512_storeu_si512(
+                    ex_arr.as_mut_ptr() as *mut __m512i,
+                    _mm512_and_si512(ent, em_vec),
+                );
+            }
+            while exc_lanes != 0 {
+                let w = exc_lanes.trailing_zeros() as usize;
+                exc_lanes &= exc_lanes - 1;
+                let mut bits = ex_arr[w];
+                let ew = exc_mask[w];
+                let base = exc_rank_base[w];
+                while bits != 0 {
+                    let bit = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let rank = (base + (ew & ((1u64 << bit) - 1)).count_ones()) as usize;
+                    let succ =
+                        unsafe { _mm512_loadu_si512(exc_succ_ptr.add(rank * 8) as *const __m512i) };
+                    nxt = _mm512_or_si512(nxt, succ);
+                }
+            }
+        }
+
+        cand = nxt;
+        pos += 1;
+
+        let mut acc_lanes = _mm512_test_epi64_mask(ent, am_vec);
+        if acc_lanes != 0 {
+            let mut acc_arr = [0u64; 8];
+            unsafe {
+                _mm512_storeu_si512(
+                    acc_arr.as_mut_ptr() as *mut __m512i,
+                    _mm512_and_si512(ent, am_vec),
+                );
+            }
+            while acc_lanes != 0 {
+                let w = acc_lanes.trailing_zeros() as usize;
+                acc_lanes &= acc_lanes - 1;
+                let mut firing = acc_arr[w];
+                while firing != 0 {
+                    let bit = firing.trailing_zeros() as usize;
+                    firing &= firing - 1;
+                    let sr = sr_table[w * 64 + bit];
+                    let start = sr.accept_start as usize;
+                    for &rep in &pool[start..start + sr.accept_len as usize] {
+                        if !on_report(rep, pos) {
+                            unsafe {
+                                _mm512_storeu_si512(
+                                    state_candidates.as_mut_ptr() as *mut __m512i,
+                                    cand,
+                                );
+                                _mm512_storeu_si512(
+                                    scratch_entered.as_mut_ptr() as *mut __m512i,
+                                    ent,
+                                );
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        _mm512_storeu_si512(state_candidates.as_mut_ptr() as *mut __m512i, cand);
+        _mm512_storeu_si512(scratch_entered.as_mut_ptr() as *mut __m512i, ent);
+    }
+    if is_eod {
+        for w in 0..8usize {
+            let mut eod_bits = scratch_entered[w] & eod_mask[w];
+            while eod_bits != 0 {
+                let bit = eod_bits.trailing_zeros() as usize;
+                eod_bits &= eod_bits - 1;
+                let sr = sr_table[w * 64 + bit];
+                let start = sr.eod_start as usize;
+                for &rep in &pool[start..start + sr.eod_len as usize] {
+                    if !on_report(rep, len) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }

@@ -43,7 +43,7 @@ static ZONE_OR_MASK: [[u8; 16]; 17] = [
     [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
 ];
 
-fn is_uniform_caseless(bytes: &[u8]) -> Option<u8> {
+pub(crate) fn is_uniform_caseless(bytes: &[u8]) -> Option<u8> {
     let first = fold_ascii_upper(*bytes.first()?);
     if bytes.iter().all(|&b| fold_ascii_upper(b) == first) {
         Some(first)
@@ -152,7 +152,7 @@ fn dp_partition_clusters(
     k_buckets
 }
 
-fn build_clusters_and_partition(
+pub(crate) fn build_clusters_and_partition(
     literals: Vec<LiteralDef>,
 ) -> (
     usize,

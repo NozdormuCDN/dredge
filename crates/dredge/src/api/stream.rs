@@ -372,6 +372,7 @@ impl Database<Streaming> {
             lbr_touched,
             raw_hits,
             spawned_suffixes,
+            rose_lazy_caches,
             ..
         } = scratch;
 
@@ -421,6 +422,7 @@ impl Database<Streaming> {
                 lbr_touched,
                 raw_hits,
                 spawned_suffixes,
+                rose_lazy_caches,
                 auto_bytes,
                 som_slots,
                 &hist_region[..stream.history_len as usize],
@@ -451,6 +453,7 @@ impl Database<Streaming> {
                 lbr_touched,
                 raw_hits,
                 spawned_suffixes,
+                rose_lazy_caches,
                 auto_bytes,
                 som_slots,
                 &hist_region[..stream.history_len as usize],
@@ -542,6 +545,7 @@ impl Database<Streaming> {
             lbr_touched,
             raw_hits,
             spawned_suffixes,
+            rose_lazy_caches,
             ..
         } = scratch;
 
@@ -612,6 +616,7 @@ impl Database<Streaming> {
             lbr_touched,
             raw_hits,
             spawned_suffixes,
+            rose_lazy_caches,
             auto_bytes,
             som_slots,
             &hist_region[..stream.history_len as usize],
@@ -673,6 +678,7 @@ impl Database<Vectored> {
             raw_hits,
             spawned_suffixes,
             vectored_history,
+            rose_lazy_caches,
             ..
         } = scratch;
 
@@ -748,6 +754,7 @@ impl Database<Vectored> {
                 lbr_touched,
                 raw_hits,
                 spawned_suffixes,
+                rose_lazy_caches,
                 auto_bytes,
                 som_slots,
                 vectored_history,
@@ -787,6 +794,7 @@ impl Database<Vectored> {
                 lbr_touched,
                 raw_hits,
                 spawned_suffixes,
+                rose_lazy_caches,
                 auto_bytes,
                 som_slots,
                 vectored_history,
