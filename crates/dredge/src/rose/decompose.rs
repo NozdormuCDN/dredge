@@ -241,12 +241,14 @@ pub fn flatten_top_alternation(hir: &Hir, max_branches: usize) -> Option<Vec<Hir
                 if out.len() >= limit {
                     return false;
                 }
-                let norm = normalize_hir_for_rose(u);
+                let target = if let Some(lk) = lead_look {
+                    Hir::concat(vec![Hir::look(lk), u.clone()])
+                } else {
+                    u.clone()
+                };
+                let norm = normalize_hir_for_rose(&target);
                 if matches!(norm.kind(), HirKind::Alternation(_)) {
-                    collect(&norm, lead_look, out, limit)
-                } else if let Some(lk) = lead_look {
-                    out.push(Hir::concat(vec![Hir::look(lk), norm]));
-                    true
+                    collect(&norm, None, out, limit)
                 } else {
                     out.push(norm);
                     true
