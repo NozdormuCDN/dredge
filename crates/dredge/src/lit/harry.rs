@@ -257,11 +257,11 @@ pub fn compile_harry(
             let any_strictly_shorter = unique_tails.iter().any(|&(_, sz, _)| k > (sz as usize));
 
             if any_shorter_or_eq {
-                for r in 0..64 {
-                    cols_6b[k][r] &= inv_bit;
+                for slot in &mut cols_6b[k] {
+                    *slot &= inv_bit;
                 }
-                for r in 0..32 {
-                    lo5_raw[k][r] &= inv_bit;
+                for slot in &mut lo5_raw[k] {
+                    *slot &= inv_bit;
                 }
             } else {
                 for &(ref tail, sz_u8, eff_ci) in &unique_tails {
@@ -296,8 +296,8 @@ pub fn compile_harry(
                     cols_12l[k][r] &= inv_bit;
                     cols_12h[k][r] &= inv_bit;
                 }
-                for r in 0..16 {
-                    hi4_raw[k][r] &= inv_bit;
+                for slot in &mut hi4_raw[k] {
+                    *slot &= inv_bit;
                 }
             } else {
                 for &(ref tail, sz_u8, _eff_ci) in &unique_tails {
@@ -306,8 +306,8 @@ pub fn compile_harry(
                     let n4 = (nxt & 0x0F) as usize;
                     hi4_raw[k][n4] &= inv_bit;
                     if k == sz {
-                        for r in 0..64 {
-                            cols_12l[k][r] &= inv_bit;
+                        for slot in &mut cols_12l[k] {
+                            *slot &= inv_bit;
                         }
                         let w = (nxt & 0xDF) as usize;
                         for m in 0..16usize {
@@ -391,8 +391,8 @@ pub fn compile_harry(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn drain_hits_block<'a, const W: usize, F>(
-    slab: &'a AlignedSlab,
+fn drain_hits_block<const W: usize, F>(
+    slab: &AlignedSlab,
     header: &HarryHeader,
     raw_inv: &[u8; W],
     mut lane_mask: u64,
@@ -400,7 +400,6 @@ fn drain_hits_block<'a, const W: usize, F>(
     base_ptr: *const u8,
     base_end_pos: usize,
     hist_len: usize,
-    cviews: &mut [Option<ConfirmView<'a>>; 8],
     history: &[u8],
     buf: &[u8],
     groups: &mut u64,
@@ -433,10 +432,8 @@ where
             if (*active_bmask & (1u8 << b_idx)) == 0 {
                 continue;
             }
-            let cv = cviews[b_idx].get_or_insert_with(|| {
-                let chdr = slab.get_pod(header.confirms[b_idx]).unwrap();
-                ConfirmView::new(slab, chdr)
-            });
+            let chdr = slab.get_pod(header.confirms[b_idx]).unwrap();
+            let cv = ConfirmView::new(slab, chdr);
             let prev_groups = *groups;
             if !cv.verify_raw_u64(
                 raw_u64,
@@ -458,9 +455,9 @@ where
                     return true;
                 }
                 b_hits |= raw_inv[lane] & *active_bmask & (!0u8 << (b_idx + 1));
-                for rem_lane in (lane + 1)..W {
+                for (rem_lane, &inv_b) in raw_inv.iter().enumerate().take(W).skip(lane + 1) {
                     if (valid_lanes_mask & (1u64 << rem_lane)) != 0
-                        && (raw_inv[rem_lane] & *active_bmask) != 0
+                        && (inv_b & *active_bmask) != 0
                     {
                         lane_mask |= 1u64 << rem_lane;
                     }
@@ -495,7 +492,6 @@ where
     }
 
     let hist_len = history.len();
-    let mut cviews: [Option<ConfirmView<'_>>; 8] = [None; 8];
     let mut last_ekey = u32::MAX;
 
     let mask_df = _mm512_set1_epi8(0xDFu8 as i8);
@@ -627,7 +623,6 @@ where
                 z_ptr,
                 0,
                 hist_len,
-                &mut cviews,
                 history,
                 buf,
                 groups,
@@ -666,7 +661,6 @@ where
                 cur_ptr,
                 pos,
                 hist_len,
-                &mut cviews,
                 history,
                 buf,
                 groups,
@@ -706,7 +700,6 @@ where
                     cur_ptr,
                     tail_base,
                     hist_len,
-                    &mut cviews,
                     history,
                     buf,
                     groups,
@@ -741,7 +734,6 @@ where
                     z_ptr,
                     pos,
                     hist_len,
-                    &mut cviews,
                     history,
                     buf,
                     groups,
@@ -783,7 +775,6 @@ where
     }
 
     let hist_len = history.len();
-    let mut cviews: [Option<ConfirmView<'_>>; 8] = [None; 8];
     let mut last_ekey = u32::MAX;
 
     let mask_1f = _mm256_set1_epi8(0x1F);
@@ -890,7 +881,6 @@ where
                 z_ptr,
                 0,
                 hist_len,
-                &mut cviews,
                 history,
                 buf,
                 groups,
@@ -928,7 +918,6 @@ where
                 cur_ptr,
                 pos,
                 hist_len,
-                &mut cviews,
                 history,
                 buf,
                 groups,
@@ -966,7 +955,6 @@ where
                     cur_ptr,
                     tail_base,
                     hist_len,
-                    &mut cviews,
                     history,
                     buf,
                     groups,
@@ -999,7 +987,6 @@ where
                     z_ptr,
                     pos,
                     hist_len,
-                    &mut cviews,
                     history,
                     buf,
                     groups,
@@ -1039,7 +1026,6 @@ where
     let min_req = header.global_min_len as usize;
     let first_possible = min_req.saturating_sub(hist_len + 1);
     let eff_start = start_offset.max(first_possible);
-    let mut cviews: [Option<ConfirmView<'_>>; 8] = [None; 8];
     let mut last_ekey = u32::MAX;
 
     let get_byte = |end_pos: usize, back: usize| -> u8 {
@@ -1060,9 +1046,9 @@ where
         let b0 = get_byte(end_pos, 0);
         if header.vbmi_mode == 1 {
             st |= header.cols_low[0][(b0 & 0x3F) as usize];
-            for k in 1..8usize {
+            for (k, col) in header.cols_low.iter().enumerate().skip(1) {
                 let cur = get_byte(end_pos, k);
-                st |= header.cols_low[k][(cur & 0x3F) as usize];
+                st |= col[(cur & 0x3F) as usize];
             }
         } else {
             st |= header.cols_low[0][(b0 & 0x3F) as usize]
@@ -1083,10 +1069,8 @@ where
             if (active_bmask & (1u8 << b_idx)) == 0 {
                 continue;
             }
-            let cv = cviews[b_idx].get_or_insert_with(|| {
-                let chdr = slab.get_pod(header.confirms[b_idx]).unwrap();
-                ConfirmView::new(slab, chdr)
-            });
+            let chdr = slab.get_pod(header.confirms[b_idx]).unwrap();
+            let cv = ConfirmView::new(slab, chdr);
             let prev_groups = *groups;
             if !cv.verify_at_end(
                 history,

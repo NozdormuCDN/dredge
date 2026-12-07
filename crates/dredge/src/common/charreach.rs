@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use rustc_hash::FxHashMap;
+use core::cmp::Ordering;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, Not, Sub};
 
 #[repr(C, align(32))]
@@ -140,6 +140,16 @@ impl CharReach {
             != 0
     }
 
+    #[inline]
+    pub const fn and_not(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] & !rhs.0[0],
+            self.0[1] & !rhs.0[1],
+            self.0[2] & !rhs.0[2],
+            self.0[3] & !rhs.0[3],
+        ])
+    }
+
     pub fn iter(&self) -> CharReachIter {
         CharReachIter {
             words: self.0,
@@ -230,12 +240,21 @@ impl Not for CharReach {
 impl Sub for CharReach {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
-        Self([
-            self.0[0] & !rhs.0[0],
-            self.0[1] & !rhs.0[1],
-            self.0[2] & !rhs.0[2],
-            self.0[3] & !rhs.0[3],
-        ])
+        self.and_not(rhs)
+    }
+}
+
+impl PartialOrd for CharReach {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CharReach {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0)
     }
 }
 
@@ -250,36 +269,55 @@ pub struct ByteClassMap {
 
 impl ByteClassMap {
     pub fn from_reaches(reaches: &[CharReach]) -> Self {
-        let mut signatures = [0u64; 256];
-        let mut class_ids = [0u16; 256];
-        let mut remap: FxHashMap<(u16, bool), u16> = FxHashMap::default();
+        let mut parts = [CharReach::empty(); 256];
+        parts[0] = CharReach::all();
+        let mut num_parts = 1usize;
+        let mut prev_r: Option<CharReach> = None;
 
-        for reach in reaches {
-            remap.clear();
-            let mut next_id = 0u16;
-            for b in 0..=255u8 {
-                let key = (class_ids[b as usize], reach.contains(b));
-                let assigned = *remap.entry(key).or_insert_with(|| {
-                    let id = next_id;
-                    next_id += 1;
-                    id
-                });
-                signatures[b as usize] = assigned as u64;
+        for r in reaches {
+            if r.is_empty() || r.is_all() || prev_r == Some(*r) {
+                continue;
             }
-            for b in 0..256 {
-                class_ids[b] = signatures[b] as u16;
+            prev_r = Some(*r);
+            let cur_n = num_parts;
+            for i in 0..cur_n {
+                let p = parts[i];
+                let inter = p & *r;
+                if !inter.is_empty() && inter != p {
+                    parts[i] = p.and_not(inter);
+                    parts[num_parts] = inter;
+                    num_parts += 1;
+                }
+            }
+            if num_parts == 256 {
+                break;
             }
         }
 
-        let mut max_class = 0u16;
+        let mut raw_part = [0u16; 256];
+        for (pid, part) in parts.iter().enumerate().take(num_parts) {
+            for b in part.iter() {
+                raw_part[b as usize] = pid as u16;
+            }
+        }
+
+        let mut remap = [u16::MAX; 256];
         let mut classes = [0u8; 256];
+        let mut next_cls = 0u16;
         for b in 0..256 {
-            classes[b] = class_ids[b] as u8;
-            if class_ids[b] > max_class {
-                max_class = class_ids[b];
-            }
+            let p = raw_part[b] as usize;
+            let cid = if remap[p] != u16::MAX {
+                remap[p]
+            } else {
+                let c = next_cls;
+                next_cls += 1;
+                remap[p] = c;
+                c
+            };
+            classes[b] = cid as u8;
         }
-        let alphabet_len = max_class + 1;
+
+        let alphabet_len = next_cls.max(1);
         let stride = (alphabet_len as usize).next_power_of_two();
         let stride_shift = stride.trailing_zeros() as u8;
 

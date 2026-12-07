@@ -47,6 +47,9 @@ pub(crate) struct RawDfa {
 }
 
 pub(crate) fn determinize_ng(ng: &NgGraph, max_states: usize) -> Option<RawDfa> {
+    if !ng.chains.is_empty() {
+        return None;
+    }
     let cap = max_states.min(65534);
     let vcount = ng.vertices.len();
     let reaches: Vec<CharReach> = ng
@@ -287,8 +290,7 @@ pub(crate) fn minimize_raw_dfa(raw: RawDfa) -> RawDfa {
     // Group 1..n by (accepts, eods) signature.
     let mut sig_map: FxHashMap<(&[ReportId], &[ReportId]), Vec<usize>> = FxHashMap::default();
     let mut sig_order: Vec<(&[ReportId], &[ReportId])> = Vec::new();
-    for ls in 1..n {
-        let os = live_to_old[ls];
+    for (ls, &os) in live_to_old.iter().enumerate().take(n).skip(1) {
         let key = (raw.accepts[os].as_slice(), raw.eods[os].as_slice());
         if let Some(list) = sig_map.get_mut(&key) {
             list.push(ls);

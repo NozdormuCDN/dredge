@@ -430,13 +430,12 @@ fn build_anchored_suffix(
         effective_flags: flags | PatternFlags::ALLOWEMPTY,
         extracted: Default::default(),
     };
-    let mut trial_rm = ReportManager::new();
-    let trial_ng = build_pattern_graph(&sub_parsed, ext, &mut trial_rm).ok()?;
-    if !trial_ng.has_reachable_accept() {
+    let mut trial_rm = rm.clone();
+    let mut suffix_ng = build_pattern_graph(&sub_parsed, ext, &mut trial_rm).ok()?;
+    if !suffix_ng.has_reachable_accept() {
         return None;
     }
-
-    let mut suffix_ng = build_pattern_graph(&sub_parsed, ext, rm).ok()?;
+    *rm = trial_rm;
     suffix_ng.vertices[NG_START_DS]
         .succs
         .retain(|&v| v == NG_START_DS);
@@ -987,9 +986,10 @@ pub fn try_extract_leftfix_trigger(
             continue;
         };
         let dfa_limit = if mode == ModeTag::Block { 1024 } else { 512 };
-        let is_dfa = determinize_ng(&lf_ng, dfa_limit).is_some();
+        let is_dfa = determinize_ng(&lf_ng, dfa_limit).is_some()
+            || (!lf_ng.chains.is_empty() && lf_ng.vertices.len() <= 512);
         if !is_dfa {
-            if mode != ModeTag::Block {
+            if !lf_ng.chains.is_empty() || mode != ModeTag::Block {
                 continue;
             }
             if max_win == u32::MAX && min_l < 5 {
@@ -1191,6 +1191,8 @@ pub fn pack_outfix_dfas(
     });
 
     let mut cur_batch: Vec<NgGraph> = Vec::new();
+    let mut cur_raw: Option<crate::nfa::mcclellan::RawDfa> = None;
+    let mut cur_cpb = 8.0f64;
     let mut cur_reach = CharReach::empty();
     let mut cur_eod_tail = false;
     let mut cur_sticky_acc = false;
@@ -1221,13 +1223,41 @@ pub fn pack_outfix_dfas(
 
     let flush_batch = |b: &mut BytecodeBuilder,
                        batch: &[NgGraph],
+                       cached_raw: Option<crate::nfa::mcclellan::RawDfa>,
                        hdrs: &mut Vec<AutomatonHeader>,
                        max_sc: &mut u32| {
         if batch.is_empty() {
             return;
         }
-        let merged = merge_graphs(batch);
-        let off: Offset<AutomatonHeader> = compile_automaton_fast_scan(b, &merged, det_cap);
+        let merged = if batch.len() == 1 {
+            batch[0].clone()
+        } else {
+            merge_graphs(batch)
+        };
+        let off: Offset<AutomatonHeader> = if let Some(raw) = cached_raw
+            && !is_legacy
+            && merged.chains.is_empty()
+            && (raw.transitions.len() <= 128
+                || !crate::nfa::csa::has_beneficial_csa_chain(&merged))
+        {
+            let (has_req_byte, req_byte, req_caseless) =
+                crate::nfa::find_eod_free_required_accept_byte(&merged);
+            let eod_tail_len = crate::nfa::find_unanchored_eod_tail_len(&merged);
+            let single_rep_plus1 = crate::nfa::find_single_report_plus1(&merged);
+            crate::nfa::compile_automaton_from_raw_with_meta(
+                b,
+                raw,
+                true,
+                has_req_byte,
+                req_byte,
+                req_caseless,
+                eod_tail_len,
+                single_rep_plus1,
+                true,
+            )
+        } else {
+            compile_automaton_fast_scan(b, &merged, det_cap)
+        };
         let h = *b.peek_pod(off);
         *max_sc = (*max_sc).max(h.scratch_bytes as u32);
         hdrs.push(h);
@@ -1235,6 +1265,84 @@ pub fn pack_outfix_dfas(
 
     for (idx, _has_anch, eod_tail, sticky_acc, req, g_reach) in indexed {
         let g = &graphs[idx];
+        if !is_legacy {
+            let solo_raw = if g.chains.is_empty() {
+                crate::nfa::mcclellan::determinize_ng_minimized(g, det_cap)
+            } else {
+                None
+            };
+            let Some(g_raw) = solo_raw else {
+                let off = crate::nfa::compile_non_dfa_outfix(builder, g, det_cap);
+                let h = *builder.peek_pod(off);
+                max_scratch = max_scratch.max(h.scratch_bytes as u32);
+                headers.push(h);
+                continue;
+            };
+            let g_cpb = effective_dfa_cpb(&g_raw, &g_reach);
+            if cur_batch.is_empty() {
+                cur_batch.push(g.clone());
+                cur_raw = Some(g_raw);
+                cur_cpb = g_cpb;
+                cur_reach = g_reach;
+                cur_eod_tail = eod_tail;
+                cur_sticky_acc = sticky_acc;
+                cur_req = req;
+                continue;
+            }
+            let combined_reach = cur_reach | g_reach;
+            let req_compatible = if cur_sticky_acc || sticky_acc || cur_eod_tail != eod_tail {
+                false
+            } else if cur_req.0 != 0 || req.0 != 0 {
+                cur_req == req
+            } else {
+                true
+            };
+            let reach_ok = if !req_compatible {
+                false
+            } else if cur_eod_tail && eod_tail {
+                true
+            } else if cur_reach.count() <= 28 && g_reach.count() <= 28 {
+                combined_reach.count() <= 28
+            } else {
+                cur_reach.count() > 28 && g_reach.count() > 28 && cur_batch.len() < 8
+            };
+            if reach_ok && cur_batch.len() < 16 {
+                let mut trial = cur_batch.clone();
+                trial.push(g.clone());
+                let merged = merge_graphs(&trial);
+                let eod_ok = !cur_eod_tail || crate::nfa::find_unanchored_eod_tail_len(&merged) > 0;
+                if eod_ok
+                    && let Some(trial_raw) =
+                        crate::nfa::mcclellan::determinize_ng_minimized(&merged, det_cap)
+                {
+                    let trial_cpb = effective_dfa_cpb(&trial_raw, &combined_reach);
+                    if cur_eod_tail || trial_cpb + 0.04 < cur_cpb + g_cpb {
+                        cur_batch = trial;
+                        cur_raw = Some(trial_raw);
+                        cur_cpb = trial_cpb;
+                        cur_reach = combined_reach;
+                        continue;
+                    }
+                }
+            }
+            flush_batch(
+                builder,
+                &cur_batch,
+                cur_raw.take(),
+                &mut headers,
+                &mut max_scratch,
+            );
+            cur_batch.clear();
+            cur_batch.push(g.clone());
+            cur_raw = Some(g_raw);
+            cur_cpb = g_cpb;
+            cur_reach = g_reach;
+            cur_eod_tail = eod_tail;
+            cur_sticky_acc = sticky_acc;
+            cur_req = req;
+            continue;
+        }
+
         if cur_batch.is_empty() {
             cur_batch.push(g.clone());
             cur_reach = g_reach;
@@ -1261,55 +1369,27 @@ pub fn pack_outfix_dfas(
             cur_reach.count() > 28 && g_reach.count() > 28 && cur_batch.len() < 8
         };
         if reach_ok && cur_batch.len() < 16 {
-            if is_legacy {
-                let cur_merged = merge_graphs(&cur_batch);
-                let cur_in_sheng = determinize_ng(&cur_merged, sheng_cap + 1)
-                    .is_some_and(|r| r.transitions.len() <= sheng_cap);
-                let mut trial = cur_batch.clone();
-                trial.push(g.clone());
-                let merged = merge_graphs(&trial);
-                let eod_ok = !cur_eod_tail || crate::nfa::find_unanchored_eod_tail_len(&merged) > 0;
-                if eod_ok && let Some(raw) = determinize_ng(&merged, 2048) {
-                    let sheng_ok = !cur_in_sheng || raw.transitions.len() <= sheng_cap;
-                    let accel_preserved = cur_eod_tail
-                        || raw.transitions.len() <= sheng_cap
-                        || combined_reach.count() > 28
-                        || raw.accels[raw.unanchored_start].is_active();
-                    if sheng_ok && accel_preserved {
-                        cur_batch = trial;
-                        cur_reach = combined_reach;
-                        continue;
-                    }
-                }
-            } else {
-                let mut trial = cur_batch.clone();
-                trial.push(g.clone());
-                let merged = merge_graphs(&trial);
-                let eod_ok = !cur_eod_tail || crate::nfa::find_unanchored_eod_tail_len(&merged) > 0;
-                if eod_ok
-                    && let Some(trial_raw) =
-                        crate::nfa::mcclellan::determinize_ng_minimized(&merged, det_cap)
-                {
-                    if cur_eod_tail {
-                        cur_batch = trial;
-                        cur_reach = combined_reach;
-                        continue;
-                    }
-                    let cur_merged = merge_graphs(&cur_batch);
-                    let cur_cpb = crate::nfa::mcclellan::determinize_ng_minimized(&cur_merged, det_cap)
-                        .map_or(8.0, |r| effective_dfa_cpb(&r, &cur_reach));
-                    let g_cpb = crate::nfa::mcclellan::determinize_ng_minimized(g, det_cap)
-                        .map_or(8.0, |r| effective_dfa_cpb(&r, &g_reach));
-                    let trial_cpb = effective_dfa_cpb(&trial_raw, &combined_reach);
-                    if trial_cpb + 0.04 < cur_cpb + g_cpb {
-                        cur_batch = trial;
-                        cur_reach = combined_reach;
-                        continue;
-                    }
+            let cur_merged = merge_graphs(&cur_batch);
+            let cur_in_sheng = determinize_ng(&cur_merged, sheng_cap + 1)
+                .is_some_and(|r| r.transitions.len() <= sheng_cap);
+            let mut trial = cur_batch.clone();
+            trial.push(g.clone());
+            let merged = merge_graphs(&trial);
+            let eod_ok = !cur_eod_tail || crate::nfa::find_unanchored_eod_tail_len(&merged) > 0;
+            if eod_ok && let Some(raw) = determinize_ng(&merged, 2048) {
+                let sheng_ok = !cur_in_sheng || raw.transitions.len() <= sheng_cap;
+                let accel_preserved = cur_eod_tail
+                    || raw.transitions.len() <= sheng_cap
+                    || combined_reach.count() > 28
+                    || raw.accels[raw.unanchored_start].is_active();
+                if sheng_ok && accel_preserved {
+                    cur_batch = trial;
+                    cur_reach = combined_reach;
+                    continue;
                 }
             }
         }
-        flush_batch(builder, &cur_batch, &mut headers, &mut max_scratch);
+        flush_batch(builder, &cur_batch, None, &mut headers, &mut max_scratch);
         cur_batch.clear();
         cur_batch.push(g.clone());
         cur_reach = g_reach;
@@ -1317,6 +1397,12 @@ pub fn pack_outfix_dfas(
         cur_sticky_acc = sticky_acc;
         cur_req = req;
     }
-    flush_batch(builder, &cur_batch, &mut headers, &mut max_scratch);
+    flush_batch(
+        builder,
+        &cur_batch,
+        cur_raw.take(),
+        &mut headers,
+        &mut max_scratch,
+    );
     (headers, max_scratch)
 }

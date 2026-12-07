@@ -19,6 +19,7 @@ bitflags! {
         const SOM_LEFTMOST = 1 << 8;
         const COMBINATION  = 1 << 9;
         const QUIET        = 1 << 10;
+        const EXTENDED_BOOL = 1 << 11;
     }
 }
 
@@ -139,6 +140,15 @@ impl<'a> Pattern<'a> {
         }
     }
 
+    pub const fn ere(id: u32, expr: &'a str, flags: PatternFlags) -> Self {
+        Self {
+            id: PatternId(id),
+            expression: Expression::Regex(expr),
+            flags: flags.union(PatternFlags::EXTENDED_BOOL),
+            ext: None,
+        }
+    }
+
     pub const fn literal(id: u32, lit: &'a [u8], flags: PatternFlags) -> Self {
         Self {
             id: PatternId(id),
@@ -160,5 +170,22 @@ impl<'a> Pattern<'a> {
     pub const fn with_ext(mut self, ext: ExprExt) -> Self {
         self.ext = Some(ext);
         self
+    }
+}
+
+/// Fuses same-target `@rx` (must-match) and `!@rx` (must-not-match) chain clauses into a single
+/// whole-input extended Boolean regex expression `\A((⊤*·A·⊤*) & ~(⊤*·B·⊤*))\z` suitable for [`Pattern::ere`].
+pub fn fuse_chain_ere(must_match: &[&str], must_not_match: &[&str]) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(must_match.len() + must_not_match.len());
+    for &m in must_match {
+        parts.push(format!(r"(?:[\x00-\xff]*(?:{m})[\x00-\xff]*)"));
+    }
+    for &nm in must_not_match {
+        parts.push(format!(r"~(?:[\x00-\xff]*(?:{nm})[\x00-\xff]*)"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(r"\A({})\z", parts.join("&"))
     }
 }

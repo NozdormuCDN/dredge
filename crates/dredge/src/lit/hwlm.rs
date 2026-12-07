@@ -6,6 +6,7 @@ use crate::lit::confirm::{LiteralDef, canonical_lit_key};
 use crate::lit::fdr::{FdrHeader, compile_fdr, exec_fdr};
 use crate::lit::harry::{HarryHeader, compile_harry, exec_harry};
 use crate::lit::noodle::{NoodleHeader, compile_noodle, exec_noodle};
+use crate::lit::sync::{SYNC_MIN_LEN, SyncHeader, compile_sync, exec_sync_dyn, has_sync_anchor};
 use crate::lit::teddy::{
     TeddyFat512Header, TeddyFatHeader, TeddySlimHeader, compile_teddy_fat, compile_teddy_fat512,
     compile_teddy_slim, exec_teddy_fat, exec_teddy_fat512, exec_teddy_slim,
@@ -23,6 +24,7 @@ pub enum HwlmEngineKind {
     Fdr = 4,
     TeddyFat512 = 5,
     Harry = 6,
+    Sync = 7,
 }
 
 #[repr(C, align(32))]
@@ -82,10 +84,11 @@ fn build_lit_accel(literals: &[LiteralDef], group_filter: u64) -> (AccelScheme, 
     (scheme, best_off as u8)
 }
 
-pub fn compile_hwlm(
+fn compile_hwlm_with_backend(
     builder: &mut BytecodeBuilder,
     literals: Vec<LiteralDef>,
     platform: Platform,
+    backend: LiteralBackend,
 ) -> Offset<HwlmTable> {
     assert!(!literals.is_empty());
     let max_lit_len = literals
@@ -96,16 +99,23 @@ pub fn compile_hwlm(
     let min_lit_len = literals.iter().map(|l| l.bytes.len()).min().unwrap_or(1);
 
     let mut unique_keys = IndexSet::with_capacity(literals.len());
+    let mut sync_unique_cnt = 0usize;
     for lit in &literals {
-        unique_keys.insert(canonical_lit_key(&lit.bytes, lit.caseless));
+        let key = canonical_lit_key(&lit.bytes, lit.caseless);
+        if unique_keys.insert(key)
+            && lit.bytes.len() >= SYNC_MIN_LEN
+            && has_sync_anchor(&lit.bytes)
+        {
+            sync_unique_cnt += 1;
+        }
     }
     let unique_cnt = unique_keys.len();
+    let res_unique_cnt = unique_cnt.saturating_sub(sync_unique_cnt);
 
     let accel1_groups = 1u64;
     let (accel1, accel1_offset) = build_lit_accel(&literals, accel1_groups);
     let (accel0, accel0_offset) = build_lit_accel(&literals, u64::MAX);
 
-    let backend = builder.literal_backend();
     let (kind, engine_offset) = if literals.len() == 1 {
         let off = compile_noodle(builder, &literals[0]);
         (HwlmEngineKind::Noodle, off.raw_offset())
@@ -115,10 +125,17 @@ pub fn compile_hwlm(
     } else if backend == LiteralBackend::Harry {
         let off = compile_harry(builder, literals);
         (HwlmEngineKind::Harry, off.raw_offset())
+    } else if backend == LiteralBackend::Sync && sync_unique_cnt > 0 {
+        let off = compile_sync(builder, literals, platform);
+        (HwlmEngineKind::Sync, off.raw_offset())
     } else if unique_cnt <= 32 && min_lit_len >= 2 {
         let off = compile_teddy_slim(builder, literals);
         (HwlmEngineKind::TeddySlim, off.raw_offset())
-    } else if unique_cnt <= 96 && min_lit_len >= 2 && platform.simd_level >= SimdLevel::Avx2 {
+    } else if unique_cnt <= 96
+        && min_lit_len >= 2
+        && platform.simd_level >= SimdLevel::Avx2
+        && (platform.simd_level < SimdLevel::Avx512Vbmi || min_lit_len < 4)
+    {
         let off = compile_teddy_fat(builder, literals);
         (HwlmEngineKind::TeddyFat, off.raw_offset())
     } else if backend == LiteralBackend::Legacy {
@@ -129,15 +146,18 @@ pub fn compile_hwlm(
             let off = compile_fdr(builder, literals);
             (HwlmEngineKind::Fdr, off.raw_offset())
         }
-    } else if platform.simd_level >= SimdLevel::Avx512Vbmi && unique_cnt <= 1_400 {
+    } else if platform.simd_level >= SimdLevel::Avx512Vbmi && unique_cnt <= 650 {
         let off = compile_harry(builder, literals);
         (HwlmEngineKind::Harry, off.raw_offset())
     } else if unique_cnt <= 256 && min_lit_len >= 2 && platform.simd_level >= SimdLevel::Avx512Bw {
         let off = compile_teddy_fat512(builder, literals);
         (HwlmEngineKind::TeddyFat512, off.raw_offset())
-    } else if platform.simd_level >= SimdLevel::Avx2 && unique_cnt <= 220 {
+    } else if platform.simd_level >= SimdLevel::Avx2 && unique_cnt <= 140 {
         let off = compile_harry(builder, literals);
         (HwlmEngineKind::Harry, off.raw_offset())
+    } else if res_unique_cnt <= 32 && sync_unique_cnt >= 64 {
+        let off = compile_sync(builder, literals, platform);
+        (HwlmEngineKind::Sync, off.raw_offset())
     } else {
         let off = compile_fdr(builder, literals);
         (HwlmEngineKind::Fdr, off.raw_offset())
@@ -156,11 +176,33 @@ pub fn compile_hwlm(
     })
 }
 
-pub fn exec_hwlm_ex<F>(
+pub fn compile_hwlm(
+    builder: &mut BytecodeBuilder,
+    literals: Vec<LiteralDef>,
+    platform: Platform,
+) -> Offset<HwlmTable> {
+    let backend = builder.literal_backend();
+    compile_hwlm_with_backend(builder, literals, platform, backend)
+}
+
+pub(crate) fn compile_hwlm_auto(
+    builder: &mut BytecodeBuilder,
+    literals: Vec<LiteralDef>,
+    platform: Platform,
+) -> Offset<HwlmTable> {
+    compile_hwlm_with_backend(builder, literals, platform, LiteralBackend::Auto)
+}
+
+pub(crate) type HwlmHitCb<'cb> =
+    dyn FnMut(ReportId, usize, usize, &mut u64, Option<&mut [u8]>) -> bool + 'cb;
+
+#[inline]
+fn exec_hwlm_non_sync_generic<F>(
     slab: &AlignedSlab,
     table: &HwlmTable,
     history: &[u8],
     buf: &[u8],
+    start_offset: usize,
     groups: &mut u64,
     mut exhausted: Option<(MmBitLayout, &mut [u8])>,
     level: SimdLevel,
@@ -169,26 +211,6 @@ pub fn exec_hwlm_ex<F>(
 where
     F: FnMut(ReportId, usize, usize, &mut u64, Option<&mut [u8]>) -> bool,
 {
-    if buf.is_empty() || *groups == 0 {
-        return true;
-    }
-
-    let mut start_offset = 0usize;
-    if history.is_empty() && buf.len() >= 64 && table.kind != (HwlmEngineKind::Noodle as u8) {
-        let (acc, acc_off) = if (*groups & !table.accel1_groups) == 0 {
-            (&table.accel1, table.accel1_offset as usize)
-        } else {
-            (&table.accel0, table.accel0_offset as usize)
-        };
-        if acc.is_active() {
-            let found = acc.accelerate(buf, 0, level);
-            if found >= buf.len() {
-                return true;
-            }
-            start_offset = found.saturating_sub(acc_off);
-        }
-    }
-
     match table.kind {
         1 => {
             let hdr = slab
@@ -201,9 +223,10 @@ where
                 .get_pod(Offset::<TeddySlimHeader>::from_raw(table.engine_offset))
                 .unwrap();
             if start_offset > 0 {
-                let mut adj = |rep: ReportId, rel_end: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
-                    on_hit(rep, start_offset + rel_end, mlen, g, ex)
-                };
+                let mut adj =
+                    |rep: ReportId, rel_end: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
+                        on_hit(rep, start_offset + rel_end, mlen, g, ex)
+                    };
                 exec_teddy_slim(
                     slab,
                     hdr,
@@ -223,9 +246,10 @@ where
                 .get_pod(Offset::<TeddyFatHeader>::from_raw(table.engine_offset))
                 .unwrap();
             if start_offset > 0 {
-                let mut adj = |rep: ReportId, rel_end: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
-                    on_hit(rep, start_offset + rel_end, mlen, g, ex)
-                };
+                let mut adj =
+                    |rep: ReportId, rel_end: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
+                        on_hit(rep, start_offset + rel_end, mlen, g, ex)
+                    };
                 exec_teddy_fat(
                     slab,
                     hdr,
@@ -261,9 +285,10 @@ where
                 .get_pod(Offset::<TeddyFat512Header>::from_raw(table.engine_offset))
                 .unwrap();
             if start_offset > 0 {
-                let mut adj = |rep: ReportId, rel_end: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
-                    on_hit(rep, start_offset + rel_end, mlen, g, ex)
-                };
+                let mut adj =
+                    |rep: ReportId, rel_end: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
+                        on_hit(rep, start_offset + rel_end, mlen, g, ex)
+                    };
                 exec_teddy_fat512(
                     slab,
                     hdr,
@@ -296,6 +321,114 @@ where
         }
         _ => unreachable!(),
     }
+}
+
+pub(crate) fn exec_hwlm_leaf(
+    slab: &AlignedSlab,
+    table: &HwlmTable,
+    history: &[u8],
+    buf: &[u8],
+    groups: &mut u64,
+    exhausted: Option<(MmBitLayout, &mut [u8])>,
+    level: SimdLevel,
+    on_hit: &mut HwlmHitCb<'_>,
+) -> bool {
+    if buf.is_empty() || *groups == 0 {
+        return true;
+    }
+    let mut start_offset = 0usize;
+    if history.is_empty() && buf.len() >= 64 && table.kind != (HwlmEngineKind::Noodle as u8) {
+        let (acc, acc_off) = if (*groups & !table.accel1_groups) == 0 {
+            (&table.accel1, table.accel1_offset as usize)
+        } else {
+            (&table.accel0, table.accel0_offset as usize)
+        };
+        if acc.is_active() {
+            let found = acc.accelerate(buf, 0, level);
+            if found >= buf.len() {
+                return true;
+            }
+            start_offset = found.saturating_sub(acc_off);
+        }
+    }
+    let mut cb = |rep: ReportId, end_pos: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
+        on_hit(rep, end_pos, mlen, g, ex)
+    };
+    exec_hwlm_non_sync_generic(
+        slab,
+        table,
+        history,
+        buf,
+        start_offset,
+        groups,
+        exhausted,
+        level,
+        &mut cb,
+    )
+}
+
+#[inline]
+pub fn exec_hwlm_ex<F>(
+    slab: &AlignedSlab,
+    table: &HwlmTable,
+    history: &[u8],
+    buf: &[u8],
+    groups: &mut u64,
+    mut exhausted: Option<(MmBitLayout, &mut [u8])>,
+    level: SimdLevel,
+    on_hit: &mut F,
+) -> bool
+where
+    F: FnMut(ReportId, usize, usize, &mut u64, Option<&mut [u8]>) -> bool,
+{
+    if buf.is_empty() || *groups == 0 {
+        return true;
+    }
+
+    let mut start_offset = 0usize;
+    if history.is_empty() && buf.len() >= 64 && table.kind != (HwlmEngineKind::Noodle as u8) {
+        let (acc, acc_off) = if (*groups & !table.accel1_groups) == 0 {
+            (&table.accel1, table.accel1_offset as usize)
+        } else {
+            (&table.accel0, table.accel0_offset as usize)
+        };
+        if acc.is_active() {
+            let found = acc.accelerate(buf, 0, level);
+            if found >= buf.len() {
+                return true;
+            }
+            start_offset = found.saturating_sub(acc_off);
+        }
+    }
+
+    if table.kind == (HwlmEngineKind::Sync as u8) {
+        let hdr = slab
+            .get_pod(Offset::<SyncHeader>::from_raw(table.engine_offset))
+            .unwrap();
+        return exec_sync_dyn(
+            slab,
+            hdr,
+            history,
+            buf,
+            start_offset,
+            groups,
+            &mut exhausted,
+            level,
+            on_hit,
+        );
+    }
+
+    exec_hwlm_non_sync_generic(
+        slab,
+        table,
+        history,
+        buf,
+        start_offset,
+        groups,
+        exhausted,
+        level,
+        on_hit,
+    )
 }
 
 pub fn exec_hwlm<F>(

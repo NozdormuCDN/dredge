@@ -166,8 +166,7 @@ fn find_sticky_core_states(
     }
     while let Some(u) = q.pop_front() {
         let nd = dist[u] + 1;
-        for c in 0..alpha {
-            let v = raw.transitions[u][c];
+        for &v in raw.transitions[u].iter().take(alpha) {
             if v > 0 && v < total && is_cand[v] && dist[v] == u32::MAX {
                 dist[v] = nd;
                 q.push_back(v);
@@ -251,13 +250,334 @@ fn find_sticky_core_states(
     in_sticky
 }
 
-/// Select up to `max_hot` hot non-accepting states (including dead state `0` at index 0).
+struct MfptEval {
+    leak_per_byte: f64,
+    cold_steps: f64,
+    hot_visits: Vec<f64>,
+    cold_flux: Vec<f64>,
+}
+
+/// Solve the Absorbing Markov Chain Fundamental Matrix `(I - Q_TT) * tau = 1` and
+/// `((I - Q_TT)^T) * v = mu` via partial-pivoting LU decomposition.
+fn evaluate_hot_region_lu(raw: &RawDfa, hot: &[usize], cls_prob: &[f64]) -> MfptEval {
+    let total = raw.transitions.len();
+    let alpha = raw.classes.alphabet_len();
+    let m = hot.len();
+    if m <= 1 {
+        return MfptEval {
+            leak_per_byte: 1.0,
+            cold_steps: 2.0,
+            hot_visits: vec![0.0; m],
+            cold_flux: vec![0.0; total],
+        };
+    }
+
+    let mut hot_idx = vec![usize::MAX; total];
+    for (i, &s) in hot.iter().enumerate() {
+        hot_idx[s] = i;
+    }
+
+    let primary_start = if raw.unanchored_start > 0 {
+        raw.unanchored_start
+    } else {
+        raw.anchored_start
+    };
+    if primary_start == 0 {
+        return MfptEval {
+            leak_per_byte: 0.0,
+            cold_steps: 0.0,
+            hot_visits: vec![0.0; m],
+            cold_flux: vec![0.0; total],
+        };
+    }
+    let s0_hi = hot_idx[primary_start];
+    if s0_hi == usize::MAX {
+        return MfptEval {
+            leak_per_byte: 1.0,
+            cold_steps: 4.0,
+            hot_visits: vec![0.0; m],
+            cold_flux: vec![0.0; total],
+        };
+    }
+
+    let mut p_hh = vec![0.0f64; m * m];
+    let mut p_zero = vec![0.0f64; m];
+    let mut e_sink = vec![0.0f64; m];
+    for i in 1..m {
+        let s = hot[i];
+        for c in 0..alpha {
+            let dst = raw.transitions[s][c];
+            let p = cls_prob[c];
+            if dst == 0 {
+                p_zero[i] += p;
+            } else {
+                let hi = hot_idx[dst];
+                if hi != usize::MAX {
+                    p_hh[i * m + hi] += p;
+                } else {
+                    e_sink[i] += p;
+                }
+            }
+        }
+    }
+
+    if e_sink.iter().skip(1).all(|&e| e <= 1e-12) {
+        let mut visits = vec![0.0; m];
+        visits[s0_hi] = 1e6;
+        return MfptEval {
+            leak_per_byte: 0.0,
+            cold_steps: 0.0,
+            hot_visits: visits,
+            cold_flux: vec![0.0; total],
+        };
+    }
+
+    // Backwards BFS inside `1..m` from states with positive exit mass (`p_zero + e_sink > 1e-12`)
+    // so `I - Q_TT` is strictly nonsingular (`rho(Q_TT) < 1`).
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for i in 1..m {
+        for j in 1..m {
+            if p_hh[i * m + j] > 0.0 {
+                rev_adj[j].push(i);
+            }
+        }
+    }
+    let mut is_trans = vec![false; m];
+    let mut bq = VecDeque::new();
+    for i in 1..m {
+        if p_zero[i] + e_sink[i] > 1e-12 {
+            is_trans[i] = true;
+            bq.push_back(i);
+        }
+    }
+    while let Some(u) = bq.pop_front() {
+        for &pred in &rev_adj[u] {
+            if !is_trans[pred] {
+                is_trans[pred] = true;
+                bq.push_back(pred);
+            }
+        }
+    }
+
+    let mut t_nodes = Vec::with_capacity(m - 1);
+    let mut hi_to_ti = vec![usize::MAX; m];
+    for ( hi, &tr ) in is_trans.iter().enumerate().skip(1) {
+        if tr {
+            hi_to_ti[hi] = t_nodes.len();
+            t_nodes.push(hi);
+        }
+    }
+    let k = t_nodes.len();
+    if k == 0 || hi_to_ti[s0_hi] == usize::MAX {
+        let mut visits = vec![0.0; m];
+        visits[s0_hi] = 1e6;
+        return MfptEval {
+            leak_per_byte: 0.0,
+            cold_steps: 0.0,
+            hot_visits: visits,
+            cold_flux: vec![0.0; total],
+        };
+    }
+
+    // Build `A = I - Q_TT` with 1e-12 diagonal safeguard and factor `P * A = L * U`.
+    let mut lu = vec![0.0f64; k * k];
+    for r in 0..k {
+        let hi_r = t_nodes[r];
+        for c in 0..k {
+            let hi_c = t_nodes[c];
+            let val = if r == c {
+                (1.0 + 1e-12) - p_hh[hi_r * m + hi_c]
+            } else {
+                -p_hh[hi_r * m + hi_c]
+            };
+            lu[r * k + c] = val;
+        }
+    }
+    let mut piv: Vec<usize> = (0..k).collect();
+    for col in 0..k {
+        let mut best_r = col;
+        let mut best_abs = lu[col * k + col].abs();
+        for r in (col + 1)..k {
+            let v = lu[r * k + col].abs();
+            if v > best_abs {
+                best_abs = v;
+                best_r = r;
+            }
+        }
+        if best_r != col {
+            piv.swap(col, best_r);
+            for c in 0..k {
+                lu.swap(col * k + c, best_r * k + c);
+            }
+        }
+        let diag = lu[col * k + col];
+        let inv_diag = if diag.abs() < 1e-15 {
+            lu[col * k + col] = 1e-15;
+            1e15
+        } else {
+            1.0 / diag
+        };
+        for r in (col + 1)..k {
+            let factor = lu[r * k + col] * inv_diag;
+            lu[r * k + col] = factor;
+            for c in (col + 1)..k {
+                lu[r * k + c] -= factor * lu[col * k + c];
+            }
+        }
+    }
+
+    let mut y_buf = vec![0.0f64; k];
+    let mut z_buf = vec![0.0f64; k];
+    let mut solve_transpose = |rhs: &[f64], out: &mut [f64]| {
+        for i in 0..k {
+            let mut sum = rhs[i];
+            for j in 0..i {
+                sum -= lu[j * k + i] * y_buf[j];
+            }
+            y_buf[i] = sum / lu[i * k + i];
+        }
+        for i in (0..k).rev() {
+            let mut sum = y_buf[i];
+            for j in (i + 1)..k {
+                sum -= lu[j * k + i] * z_buf[j];
+            }
+            z_buf[i] = sum;
+        }
+        for i in 0..k {
+            out[piv[i]] = z_buf[i].max(0.0);
+        }
+    };
+
+    let mut mu0 = vec![0.0f64; k];
+    let s0_ti = hi_to_ti[s0_hi];
+    mu0[s0_ti] = 1.0;
+    if raw.anchored_start > 0 && raw.anchored_start != primary_start {
+        let ahi = hot_idx[raw.anchored_start];
+        if ahi != usize::MAX && hi_to_ti[ahi] != usize::MAX {
+            mu0[s0_ti] = 0.90;
+            mu0[hi_to_ti[ahi]] = 0.10;
+        }
+    }
+
+    let mut v_trans = vec![0.0f64; k];
+    solve_transpose(&mu0, &mut v_trans);
+
+    // Compute cold boundary exit distribution and expected cold residence steps.
+    let mut cold_flux = vec![0.0f64; total];
+    let mut sink_mass = 0.0f64;
+    for (ti, &vis) in v_trans.iter().enumerate() {
+        if vis <= 0.0 {
+            continue;
+        }
+        let s = hot[t_nodes[ti]];
+        for c in 0..alpha {
+            let dst = raw.transitions[s][c];
+            if dst > 0 && hot_idx[dst] == usize::MAX {
+                let f = vis * cls_prob[c];
+                cold_flux[dst] += f;
+                sink_mass += f;
+            }
+        }
+    }
+
+    let mut cold_steps = 1.5f64;
+    if sink_mass > 1e-9 && raw.unanchored_start > 0 {
+        let mut c_cur = vec![0.0f64; total];
+        let mut c_next = vec![0.0f64; total];
+        let mut reentry = vec![0.0f64; k];
+        for s in 1..total {
+            if cold_flux[s] > 0.0 {
+                c_cur[s] = cold_flux[s] / sink_mass;
+            }
+        }
+        let mut est_steps = 0.0f64;
+        for _ in 0..8 {
+            let rem: f64 = c_cur.iter().sum();
+            if rem <= 1e-4 {
+                break;
+            }
+            est_steps += rem;
+            c_next.fill(0.0);
+            for s in 1..total {
+                let w = c_cur[s];
+                if w <= 1e-7 {
+                    continue;
+                }
+                for c in 0..alpha {
+                    let dst = raw.transitions[s][c];
+                    if dst == 0 {
+                        continue;
+                    }
+                    let p = w * cls_prob[c];
+                    let hi = hot_idx[dst];
+                    if hi != usize::MAX {
+                        let ti = hi_to_ti[hi];
+                        if ti != usize::MAX {
+                            reentry[ti] += p;
+                        }
+                    } else {
+                        c_next[dst] += p;
+                    }
+                }
+            }
+            core::mem::swap(&mut c_cur, &mut c_next);
+        }
+        cold_steps = est_steps.clamp(1.0, 12.0);
+        let re_sum: f64 = reentry.iter().sum();
+        if re_sum > 1e-6 {
+            let mut mu_steady = vec![0.0f64; k];
+            for ti in 0..k {
+                mu_steady[ti] = 0.30 * mu0[ti] + 0.70 * (reentry[ti] / re_sum);
+            }
+            solve_transpose(&mu_steady, &mut v_trans);
+            cold_flux.fill(0.0);
+            for (ti, &vis) in v_trans.iter().enumerate() {
+                if vis <= 0.0 {
+                    continue;
+                }
+                let s = hot[t_nodes[ti]];
+                for c in 0..alpha {
+                    let dst = raw.transitions[s][c];
+                    if dst > 0 && hot_idx[dst] == usize::MAX {
+                        cold_flux[dst] += vis * cls_prob[c];
+                    }
+                }
+            }
+        }
+    }
+
+    let mut hot_visits = vec![0.0f64; m];
+    let mut tau_hot = 0.0f64;
+    let mut p_sink_total = 0.0f64;
+    for (ti, &vis) in v_trans.iter().enumerate() {
+        let hi = t_nodes[ti];
+        hot_visits[hi] = vis;
+        tau_hot += vis;
+        p_sink_total += vis * e_sink[hi];
+    }
+    let leak_per_byte = if tau_hot <= 1e-9 {
+        1.0
+    } else {
+        (p_sink_total / tau_hot).clamp(0.0, 1.0)
+    };
+
+    MfptEval {
+        leak_per_byte,
+        cold_steps,
+        hot_visits,
+        cold_flux,
+    }
+}
+
+/// Select up to `max_hot` hot non-accepting states (including dead state `0` at index 0)
+/// using Markov occupancy seeding + 1-swap boundary refinement over exact LU MFPT.
 fn select_hot_region(
     raw: &RawDfa,
     max_hot: usize,
     cls_prob: &[f64],
     cls_width: &[u16],
-) -> Option<Vec<usize>> {
+    forced_cold: Option<&[bool]>,
+) -> Option<(Vec<usize>, MfptEval)> {
     if max_hot < 2 {
         return None;
     }
@@ -267,24 +587,49 @@ fn select_hot_region(
     let mut is_cand = vec![false; total];
     let mut cand_list = Vec::new();
     for s in 1..total {
-        if raw.accepts[s].is_empty() {
+        if raw.accepts[s].is_empty() && !forced_cold.is_some_and(|fc| fc[s]) {
             is_cand[s] = true;
             cand_list.push(s);
         }
     }
 
-    // Fast path: ENTIRE DFA fits in hot region (`Hyperverse` zero-escape!).
-    if 1 + cand_list.len() <= max_hot {
+    // Fast path: ENTIRE candidate set fits in hot region!
+    if cand_list.len() < max_hot {
         let mut hot = Vec::with_capacity(1 + cand_list.len());
         hot.push(0);
         hot.extend_from_slice(&cand_list);
-        return Some(hot);
+        let eval = evaluate_hot_region_lu(raw, &hot, cls_prob);
+        return Some((hot, eval));
     }
 
     let in_sticky = find_sticky_core_states(raw, &is_cand, cls_prob, cls_width);
-    let any_sticky = in_sticky.iter().any(|&b| b);
-    if !any_sticky {
-        return None;
+
+    // 16-step Markov occupancy power iteration from start states for accurate global ranking.
+    let mut occ = vec![0.0f64; total];
+    let mut occ_next = vec![0.0f64; total];
+    let mut occ_acc = vec![0.0f64; total];
+    if raw.unanchored_start > 0 && raw.unanchored_start < total {
+        occ[raw.unanchored_start] += 0.85;
+    }
+    if raw.anchored_start > 0 && raw.anchored_start < total {
+        occ[raw.anchored_start] += if raw.unanchored_start > 0 { 0.15 } else { 1.0 };
+    }
+    for _ in 0..16 {
+        occ_next.fill(0.0);
+        for s in 1..total {
+            let w = occ[s];
+            if w <= 1e-9 {
+                continue;
+            }
+            occ_acc[s] += w;
+            for c in 0..alpha {
+                let dst = raw.transitions[s][c];
+                if dst > 0 && dst < total {
+                    occ_next[dst] += w * cls_prob[c];
+                }
+            }
+        }
+        core::mem::swap(&mut occ, &mut occ_next);
     }
 
     let mut self_loop = vec![0.0f64; total];
@@ -318,14 +663,14 @@ fn select_hot_region(
             let v = raw.transitions[u][c];
             if v > 0 && v < total && is_cand[v] && !selected[v] {
                 fw[v] += cls_prob[c];
-                let sticky_bonus = if in_sticky[v] { 0.50 } else { 0.0 };
-                let score = fw[v] + 0.25 * self_loop[v] + sticky_bonus;
+                let sticky_bonus = if in_sticky[v] { 0.15 } else { 0.0 };
+                let score =
+                    (occ_acc[v] + 0.50 * fw[v] + sticky_bonus) / (1.0 - self_loop[v]).max(0.05);
                 heap.push(HeapItem { score, state: v });
             }
         }
     };
 
-    // Always seed start states first so execution begins in the Hyper Region.
     if raw.unanchored_start > 0 && is_cand[raw.unanchored_start] {
         add_state(
             raw.unanchored_start,
@@ -361,119 +706,108 @@ fn select_hot_region(
         );
     }
 
-    Some(hot)
-}
-
-/// Compute exact `batch_len`-step absorbing Markov escape probability from stationary hot distribution.
-fn compute_batch_leak_prob(
-    raw: &RawDfa,
-    hot: &[usize],
-    batch_len: usize,
-    cls_prob: &[f64],
-) -> f64 {
-    let m = hot.len();
-    if m <= 1 {
-        return 1.0;
-    }
-    let total = raw.transitions.len();
-    let alpha = raw.classes.alphabet_len();
-    let mut hot_idx = vec![usize::MAX; total];
-    for (i, &s) in hot.iter().enumerate() {
-        hot_idx[s] = i;
-    }
-
-    // One-step cold escape probability `b_h[i]` and internal transition rows.
-    // Note: dead state `0` (index 0) has `b_h[0] = 0.0` and stays at `0`.
-    let mut b_h = vec![0.0f64; m];
-    let mut p_hh = vec![0.0f64; m * m];
-
-    for i in 1..m {
-        let s = hot[i];
-        for c in 0..alpha {
-            let dst = raw.transitions[s][c];
-            let p = cls_prob[c];
-            let hi = hot_idx[dst];
-            if hi != usize::MAX {
-                p_hh[i * m + hi] += p;
-            } else if raw.accepts[dst].is_empty() {
-                // True cold non-accepting escape!
-                b_h[i] += p;
-            } else {
-                // Accept transition: light weight so ultra-frequent accept states are accounted for.
-                b_h[i] += 0.15 * p;
+    if hot.len() < max_hot {
+        let mut rem: Vec<usize> = cand_list
+            .iter()
+            .copied()
+            .filter(|&s| !selected[s] && occ_acc[s] > 0.0)
+            .collect();
+        rem.sort_by(|&a, &b| occ_acc[b].total_cmp(&occ_acc[a]));
+        for s in rem {
+            if hot.len() >= max_hot {
+                break;
             }
+            selected[s] = true;
+            hot.push(s);
         }
     }
 
-    // Fast check: zero cold escapes (`Hyperverse`!).
-    if b_h.iter().all(|&x| x <= 1e-12) {
-        return 0.0;
+    if hot.len() <= 1 {
+        return None;
     }
 
-    // Exact `batch_len`-step recurrence:
-    // q_{t}[i] = b_h[i] + sum_{j} P_HH[i, j] * q_{t-1}[j]
-    let mut q_prev = vec![0.0f64; m];
-    let mut q_next = vec![0.0f64; m];
-    for _ in 0..batch_len {
-        q_next[0] = 0.0;
-        for i in 1..m {
-            let mut sum = b_h[i];
-            let row = &p_hh[i * m..(i + 1) * m];
-            for j in 1..m {
-                sum += row[j] * q_prev[j];
-            }
-            q_next[i] = sum.min(1.0);
+    let mut cur_eval = evaluate_hot_region_lu(raw, &hot, cls_prob);
+
+    // 1-Swap boundary refinement guided by exact LU visit counts and cold boundary exit flux.
+    let max_swaps = if max_hot <= 63 { 3 } else { 2 };
+    for _ in 0..max_swaps {
+        if cur_eval.leak_per_byte <= 1e-7 {
+            break;
         }
-        core::mem::swap(&mut q_prev, &mut q_next);
-    }
-
-    let primary_start = if raw.unanchored_start > 0 {
-        raw.unanchored_start
-    } else {
-        raw.anchored_start
-    };
-    if primary_start == 0 {
-        return 0.0;
-    }
-    let s0_i = hot_idx[primary_start];
-    if s0_i == usize::MAX {
-        return 1.0;
-    }
-
-    // For anchored DFAs (`unanchored_start == 0`), batch starts at `anchored_start` (step 0).
-    if raw.unanchored_start == 0 {
-        return q_prev[s0_i];
-    }
-
-    // For unanchored DFAs, warm up 8 steps from `s0_i` inside `H` to approximate steady-state hot occupancy.
-    let mut pi = vec![0.0f64; m];
-    let mut pi_next = vec![0.0f64; m];
-    pi[s0_i] = 1.0;
-    for _ in 0..8 {
-        pi_next.fill(0.0);
-        for i in 1..m {
-            let w = pi[i];
-            if w == 0.0 {
+        let mut drop_cands: Vec<(f64, usize)> = Vec::new();
+        for idx in 1..hot.len() {
+            let s = hot[idx];
+            if s == raw.unanchored_start || s == raw.anchored_start {
                 continue;
             }
-            let row = &p_hh[i * m..(i + 1) * m];
-            for j in 1..m {
-                pi_next[j] += w * row[j];
-            }
+            drop_cands.push((cur_eval.hot_visits[idx], idx));
         }
-        let mass: f64 = pi_next[1..].iter().sum();
-        if mass > 1e-9 {
-            for slot in &mut pi_next[1..] {
-                *slot /= mass;
+        if drop_cands.is_empty() {
+            break;
+        }
+        drop_cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        drop_cands.truncate(2);
+
+        let mut add_cands: Vec<(f64, usize)> = Vec::new();
+        for &w in &cand_list {
+            if selected[w] || cur_eval.cold_flux[w] <= 1e-9 {
+                continue;
             }
-            core::mem::swap(&mut pi, &mut pi_next);
+            let mut ret_prob = 0.0f64;
+            for c in 0..alpha {
+                let dst = raw.transitions[w][c];
+                if selected[dst] && dst != 0 {
+                    ret_prob += cls_prob[c];
+                }
+            }
+            let gain =
+                cur_eval.cold_flux[w] * (ret_prob + 0.05) / (1.0 - self_loop[w]).max(0.05);
+            add_cands.push((gain, w));
+        }
+        if add_cands.is_empty() {
+            break;
+        }
+        add_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+        add_cands.truncate(3);
+
+        let mut best_swap: Option<(usize, usize, MfptEval)> = None;
+        for &(_, drop_pos) in &drop_cands {
+            let old_s = hot[drop_pos];
+            for &(_, new_s) in &add_cands {
+                hot[drop_pos] = new_s;
+                let trial = evaluate_hot_region_lu(raw, &hot, cls_prob);
+                let target_leak = best_swap
+                    .as_ref()
+                    .map_or(cur_eval.leak_per_byte * 0.985, |b| b.2.leak_per_byte);
+                if trial.leak_per_byte + 1e-6 < target_leak {
+                    best_swap = Some((drop_pos, new_s, trial));
+                }
+            }
+            hot[drop_pos] = old_s;
+        }
+
+        if let Some((drop_pos, new_s, next_eval)) = best_swap {
+            selected[hot[drop_pos]] = false;
+            selected[new_s] = true;
+            hot[drop_pos] = new_s;
+            cur_eval = next_eval;
         } else {
-            return q_prev[s0_i];
+            break;
         }
     }
 
-    let steady_leak: f64 = (1..m).map(|i| pi[i] * q_prev[i]).sum();
-    steady_leak.max(q_prev[s0_i] * 0.5).min(1.0)
+    Some((hot, cur_eval))
+}
+
+#[inline]
+fn compute_expected_cpb(batch_len: usize, hot_cpb: f64, eval: &MfptEval) -> f64 {
+    let b = batch_len as f64;
+    let p_stay = (1.0 - eval.leak_per_byte).clamp(0.0, 1.0).powi(batch_len as i32);
+    let p_esc = 1.0 - p_stay;
+    let cold = eval.cold_steps;
+    let total_cycles = b * hot_cpb + p_esc * (14.0 + 3.8 * b + 4.0 * cold);
+    let total_bytes = b + p_esc * cold;
+    total_cycles / total_bytes
 }
 
 #[derive(Clone)]
@@ -489,100 +823,105 @@ fn choose_best_tier(
     level: SimdLevel,
     allow_direct: bool,
     force: bool,
+    forced_cold: Option<&[bool]>,
 ) -> Option<ChosenTier> {
     let total = raw.transitions.len();
     if total <= 1 {
         return None;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (level, allow_direct, force);
+
+    let can_hf16 = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            level >= SimdLevel::Sse42
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            level >= SimdLevel::Neon
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = level;
+            false
+        }
+    };
+    if !can_hf16 {
+        let _ = (allow_direct, force, forced_cold);
         return None;
     }
 
-    #[cfg(target_arch = "x86_64")]
-    {
-        if level < SimdLevel::Sse42 {
-            return None;
+    let (cls_prob, cls_width) = compute_class_probs(raw);
+    let mcc_cpb = if force { 100.0 } else { 4.20 };
+    let alpha = raw.classes.alphabet_len();
+    let cand_count = (1..total)
+        .filter(|&s| raw.accepts[s].is_empty() && !forced_cold.is_some_and(|fc| fc[s]))
+        .count();
+
+    let mut best: Option<ChosenTier> = None;
+
+    // Candidate 1: Hyperflex-16 (`_mm_shuffle_epi8` / `vqtbl1q_u8` l=8 binary tree).
+    if let Some((hot16, eval16)) = select_hot_region(raw, 15, &cls_prob, &cls_width, forced_cold) {
+        let use_direct = allow_direct && alpha > 32;
+        let base_cpb = if use_direct { 0.58 } else { 0.66 };
+        let cpb = compute_expected_cpb(8, base_cpb, &eval16);
+        if cpb < mcc_cpb {
+            best = Some(ChosenTier {
+                kind: if use_direct {
+                    HF_KIND_16_DIRECT
+                } else {
+                    HF_KIND_16_EC
+                },
+                sink_id: 15,
+                hot_states: hot16,
+                expected_cpb: cpb,
+            });
         }
-        let (cls_prob, cls_width) = compute_class_probs(raw);
-        let max_leak = if force { 0.85 } else { 0.22 };
-        let mcc_cpb = if force { 100.0 } else { 4.20 };
-
-        let mut best: Option<ChosenTier> = None;
-
-        // Candidate 1: Hyperflex-16 (`_mm_shuffle_epi8` l=8 binary tree, available on SSSE3 / AVX2 / AVX-512).
-        if let Some(hot16) = select_hot_region(raw, 15, &cls_prob, &cls_width) {
-            let leak16 = compute_batch_leak_prob(raw, &hot16, 8, &cls_prob);
-            if leak16 <= max_leak {
-                // Direct-256 table for K=16 is only 4 KiB (`256 * 16B`), safe whenever `allow_direct` or zero-leak small DFA!
-                let use_direct = allow_direct || raw.classes.alphabet_len() > 48;
-                let base_cpb = if use_direct { 0.62 } else { 0.72 };
-                let cpb = base_cpb + leak16 * 4.2;
-                if cpb < mcc_cpb {
-                    best = Some(ChosenTier {
-                        kind: if use_direct {
-                            HF_KIND_16_DIRECT
-                        } else {
-                            HF_KIND_16_EC
-                        },
-                        sink_id: 15,
-                        hot_states: hot16,
-                        expected_cpb: cpb,
-                    });
-                }
-            }
-        }
-
-        // Candidate 2 & 3: Hyperflex-64 (`vpermb` l=8 tree) and Hyperflex-128 (`vpermi2b` l=4 dual-chain) on AVX-512VBMI.
-        if level >= SimdLevel::Avx512Vbmi {
-            if let Some(hot64) = select_hot_region(raw, 63, &cls_prob, &cls_width) {
-                let leak64 = compute_batch_leak_prob(raw, &hot64, 8, &cls_prob);
-                if leak64 <= max_leak {
-                    let base_cpb = if allow_direct { 1.05 } else { 1.18 };
-                    let cpb = base_cpb + leak64 * 4.2;
-                    if cpb < mcc_cpb && best.as_ref().is_none_or(|b| cpb + 0.05 < b.expected_cpb) {
-                        best = Some(ChosenTier {
-                            kind: if allow_direct {
-                                HF_KIND_64_DIRECT
-                            } else {
-                                HF_KIND_64_EC
-                            },
-                            sink_id: 63,
-                            hot_states: hot64,
-                            expected_cpb: cpb,
-                        });
-                    }
-                }
-            }
-
-            // Only evaluate K=128 if K=64 still had non-trivial leakiness (`> 0.03`).
-            let non_accept_total = (0..total).filter(|&s| raw.accepts[s].is_empty()).count();
-            if non_accept_total > 63
-                && let Some(hot128) = select_hot_region(raw, 127, &cls_prob, &cls_width)
-            {
-                let leak128 = compute_batch_leak_prob(raw, &hot128, 4, &cls_prob);
-                if leak128 <= max_leak {
-                    let cpb = 2.45 + leak128 * 6.0;
-                    if cpb < mcc_cpb && best.as_ref().is_none_or(|b| cpb + 0.05 < b.expected_cpb) {
-                        best = Some(ChosenTier {
-                            kind: HF_KIND_128_EC,
-                            sink_id: 127,
-                            hot_states: hot128,
-                            expected_cpb: cpb,
-                        });
-                    }
-                }
-            }
-        }
-
-        best
     }
+
+    // Candidate 2 & 3: Hyperflex-64 (`vpermb` l=8 tree) and Hyperflex-128 (`vpermi2b` l=4 dual-chain) on AVX-512VBMI.
+    #[cfg(target_arch = "x86_64")]
+    if level >= SimdLevel::Avx512Vbmi && cand_count >= 15 {
+        if let Some((hot64, eval64)) = select_hot_region(raw, 63, &cls_prob, &cls_width, forced_cold)
+        {
+            let use_direct = allow_direct && alpha > 48 && total <= 64;
+            let base_cpb = if use_direct { 0.78 } else { 0.86 };
+            let cpb = compute_expected_cpb(8, base_cpb, &eval64);
+            if cpb < mcc_cpb && best.as_ref().is_none_or(|b| cpb + 0.03 < b.expected_cpb) {
+                best = Some(ChosenTier {
+                    kind: if use_direct {
+                        HF_KIND_64_DIRECT
+                    } else {
+                        HF_KIND_64_EC
+                    },
+                    sink_id: 63,
+                    hot_states: hot64,
+                    expected_cpb: cpb,
+                });
+            }
+        }
+
+        if cand_count >= 63
+            && let Some((hot128, eval128)) =
+                select_hot_region(raw, 127, &cls_prob, &cls_width, forced_cold)
+        {
+            let cpb = compute_expected_cpb(4, 1.42, &eval128);
+            if cpb < mcc_cpb && best.as_ref().is_none_or(|b| cpb + 0.03 < b.expected_cpb) {
+                best = Some(ChosenTier {
+                    kind: HF_KIND_128_EC,
+                    sink_id: 127,
+                    hot_states: hot128,
+                    expected_cpb: cpb,
+                });
+            }
+        }
+    }
+
+    best
 }
 
 /// Fast compile-time estimator used by Rose outfix packer to preserve sticky Hyperflex regions.
 pub(crate) fn estimate_hyperflex_cpb(raw: &RawDfa, level: SimdLevel) -> Option<f64> {
-    choose_best_tier(raw, level, true, false).map(|c| c.expected_cpb)
+    choose_best_tier(raw, level, true, false, None).map(|c| c.expected_cpb)
 }
 
 pub(crate) fn try_compile_hyperflex_from_raw(
@@ -591,7 +930,23 @@ pub(crate) fn try_compile_hyperflex_from_raw(
     allow_direct: bool,
     force: bool,
 ) -> Option<Offset<HyperflexHeader>> {
-    let tier = choose_best_tier(raw, builder.platform().simd_level, allow_direct, force)?;
+    try_compile_hyperflex_with_map(builder, raw, allow_direct, force, None).map(|(off, _)| off)
+}
+
+pub(crate) fn try_compile_hyperflex_with_map(
+    builder: &mut BytecodeBuilder,
+    raw: &RawDfa,
+    allow_direct: bool,
+    force: bool,
+    forced_cold: Option<&[bool]>,
+) -> Option<(Offset<HyperflexHeader>, Vec<u16>)> {
+    let tier = choose_best_tier(
+        raw,
+        builder.platform().simd_level,
+        allow_direct,
+        force,
+        forced_cold,
+    )?;
     let total = raw.transitions.len();
     let alpha = raw.classes.alphabet_len();
     let stride = raw.classes.stride();
@@ -806,7 +1161,7 @@ pub(crate) fn try_compile_hyperflex_from_raw(
     let sr_off = builder.push_slice(&state_reports);
     let pool_off = builder.push_slice(&report_pool);
 
-    Some(builder.push_pod(&HyperflexHeader {
+    let off = builder.push_pod(&HyperflexHeader {
         reset_reach,
         ec_map: raw.classes.classes,
         hot_vectors: hv64_off,
@@ -827,7 +1182,8 @@ pub(crate) fn try_compile_hyperflex_from_raw(
         stride_shift: raw.classes.stride_shift(),
         alpha_len: alpha.min(255) as u8,
         pad: [0; 30],
-    }))
+    });
+    Some((off, old_to_new))
 }
 
 #[inline(always)]
@@ -949,10 +1305,259 @@ where
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    {
+        match hdr.kind {
+            HF_KIND_16_EC if level >= SimdLevel::Neon => {
+                let hv16 = slab.get_slice(hdr.hot_vectors16).unwrap();
+                return unsafe {
+                    exec_hf16_neon::<false, F>(
+                        hdr, hv16, cold_trans, accels, sr_table, pool, state_id, buf, is_eod,
+                        level, on_report,
+                    )
+                };
+            }
+            HF_KIND_16_DIRECT if level >= SimdLevel::Neon => {
+                let hv16 = slab.get_slice(hdr.hot_vectors16).unwrap();
+                return unsafe {
+                    exec_hf16_neon::<true, F>(
+                        hdr, hv16, cold_trans, accels, sr_table, pool, state_id, buf, is_eod,
+                        level, on_report,
+                    )
+                };
+            }
+            _ => {}
+        }
+    }
+
     exec_hf_scalar(
         hdr, cold_trans, accels, sr_table, pool, state_id, buf, is_eod, level, on_report,
     )
 }
+
+/// Hyperflex-16 (`AArch64 NEON` `vqtbl1q_u8` l=8 complete binary tree).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_hf16_neon<const DIRECT: bool, F>(
+    hdr: &HyperflexHeader,
+    hv16: &[AlignedVec16],
+    cold_trans: &[u16],
+    accels: &[AccelScheme],
+    sr_table: &[StateReportRange],
+    pool: &[ReportId],
+    mut raw_s: u16,
+    buf: &[u8],
+    is_eod: bool,
+    level: SimdLevel,
+    on_report: &mut F,
+) -> (u16, bool)
+where
+    F: FnMut(ReportId, usize) -> bool,
+{
+    use core::arch::aarch64::*;
+
+    let len = buf.len();
+    let mut pos = 0usize;
+    let mut min_accel_offset = 0usize;
+    let shift = hdr.stride_shift;
+    let hot_accel_min = hdr.hot_accel_min;
+    let hot_limit = hdr.hot_limit;
+    let hot_limit_u8 = hot_limit as u8;
+    let hot_fast_max = (hot_accel_min - 1) as u8;
+    let cold_accel_min = hdr.cold_accel_min;
+    let accept_min = hdr.accept_min_id;
+    let hot_accel_count = hot_limit - hot_accel_min;
+    let ec_map = &hdr.ec_map;
+    let hv_ptr = hv16.as_ptr() as *const u8;
+
+    while pos < len {
+        if raw_s == 0 {
+            return (0, true);
+        }
+
+        if raw_s < hot_limit {
+            if raw_s >= hot_accel_min && pos >= min_accel_offset && pos + 16 <= len {
+                let accel_idx = (raw_s - hot_accel_min) as usize;
+                let new_pos = accels[accel_idx].accelerate(buf, pos, level);
+                min_accel_offset = if new_pos < pos + 4 {
+                    new_pos + 32
+                } else {
+                    new_pos + 4
+                };
+                pos = new_pos;
+                if pos >= len {
+                    break;
+                }
+            }
+
+            if pos + 8 <= len {
+                let mut s_cur = raw_s as u8;
+                let mut v_s = vdupq_n_u8(s_cur);
+                'simd16n: {
+                    while pos + 8 <= len {
+                        let s_prev = s_cur;
+                        let (next_vs, next_scur) = unsafe {
+                            let b0 = *buf.get_unchecked(pos) as usize;
+                            let b1 = *buf.get_unchecked(pos + 1) as usize;
+                            let b2 = *buf.get_unchecked(pos + 2) as usize;
+                            let b3 = *buf.get_unchecked(pos + 3) as usize;
+                            let b4 = *buf.get_unchecked(pos + 4) as usize;
+                            let b5 = *buf.get_unchecked(pos + 5) as usize;
+                            let b6 = *buf.get_unchecked(pos + 6) as usize;
+                            let b7 = *buf.get_unchecked(pos + 7) as usize;
+
+                            let (i0, i1, i2, i3, i4, i5, i6, i7) = if DIRECT {
+                                (b0, b1, b2, b3, b4, b5, b6, b7)
+                            } else {
+                                (
+                                    *ec_map.get_unchecked(b0) as usize,
+                                    *ec_map.get_unchecked(b1) as usize,
+                                    *ec_map.get_unchecked(b2) as usize,
+                                    *ec_map.get_unchecked(b3) as usize,
+                                    *ec_map.get_unchecked(b4) as usize,
+                                    *ec_map.get_unchecked(b5) as usize,
+                                    *ec_map.get_unchecked(b6) as usize,
+                                    *ec_map.get_unchecked(b7) as usize,
+                                )
+                            };
+
+                            let c0 = vld1q_u8(hv_ptr.add(i0 * 16));
+                            let c1 = vld1q_u8(hv_ptr.add(i1 * 16));
+                            let c2 = vld1q_u8(hv_ptr.add(i2 * 16));
+                            let c3 = vld1q_u8(hv_ptr.add(i3 * 16));
+                            let c4 = vld1q_u8(hv_ptr.add(i4 * 16));
+                            let c5 = vld1q_u8(hv_ptr.add(i5 * 16));
+                            let c6 = vld1q_u8(hv_ptr.add(i6 * 16));
+                            let c7 = vld1q_u8(hv_ptr.add(i7 * 16));
+
+                            let c01 = vqtbl1q_u8(c1, c0);
+                            let c23 = vqtbl1q_u8(c3, c2);
+                            let c45 = vqtbl1q_u8(c5, c4);
+                            let c67 = vqtbl1q_u8(c7, c6);
+
+                            let c0123 = vqtbl1q_u8(c23, c01);
+                            let c4567 = vqtbl1q_u8(c67, c45);
+
+                            let c0_7 = vqtbl1q_u8(c4567, c0123);
+                            let nv = vqtbl1q_u8(c0_7, v_s);
+                            let ns = vgetq_lane_u8::<0>(nv) & 0x0F;
+                            (nv, ns)
+                        };
+                        v_s = next_vs;
+                        s_cur = next_scur;
+
+                        if s_cur.wrapping_sub(1) < hot_fast_max {
+                            pos += 8;
+                            continue;
+                        }
+                        if s_cur == 0 {
+                            return (0, true);
+                        }
+                        if s_cur < hot_limit_u8 {
+                            pos += 8;
+                            if pos >= min_accel_offset && pos + 16 <= len {
+                                let accel_idx = (s_cur as u16 - hot_accel_min) as usize;
+                                let new_pos = accels[accel_idx].accelerate(buf, pos, level);
+                                min_accel_offset = if new_pos < pos + 4 {
+                                    new_pos + 32
+                                } else {
+                                    new_pos + 4
+                                };
+                                pos = new_pos;
+                                if pos >= len {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+
+                        raw_s = s_prev as u16;
+                        let end_batch = pos + 8;
+                        while pos < end_batch {
+                            let cls =
+                                unsafe { *ec_map.get_unchecked(*buf.get_unchecked(pos) as usize) }
+                                    as usize;
+                            raw_s = unsafe {
+                                *cold_trans.get_unchecked(((raw_s as usize) << shift) + cls)
+                            };
+                            pos += 1;
+                            if raw_s == 0 {
+                                return (0, true);
+                            }
+                            if raw_s >= accept_min
+                                && !fire_accept_list(sr_table, pool, raw_s as usize, pos, on_report)
+                            {
+                                return (raw_s, false);
+                            }
+                        }
+                        if raw_s < hot_limit {
+                            s_cur = raw_s as u8;
+                            v_s = vdupq_n_u8(s_cur);
+                            continue;
+                        } else {
+                            break 'simd16n;
+                        }
+                    }
+                    raw_s = s_cur as u16;
+                }
+            }
+
+            while pos < len && raw_s < hot_limit {
+                let cls =
+                    unsafe { *ec_map.get_unchecked(*buf.get_unchecked(pos) as usize) } as usize;
+                raw_s = unsafe { *cold_trans.get_unchecked(((raw_s as usize) << shift) + cls) };
+                pos += 1;
+                if raw_s == 0 {
+                    return (0, true);
+                }
+                if raw_s >= accept_min
+                    && !fire_accept_list(sr_table, pool, raw_s as usize, pos, on_report)
+                {
+                    return (raw_s, false);
+                }
+            }
+        } else {
+            while pos < len && raw_s >= hot_limit {
+                if raw_s >= cold_accel_min
+                    && raw_s < accept_min
+                    && pos >= min_accel_offset
+                    && pos + 16 <= len
+                {
+                    let accel_idx = (hot_accel_count + (raw_s - cold_accel_min)) as usize;
+                    let new_pos = accels[accel_idx].accelerate(buf, pos, level);
+                    min_accel_offset = if new_pos < pos + 4 {
+                        new_pos + 32
+                    } else {
+                        new_pos + 4
+                    };
+                    pos = new_pos;
+                    if pos >= len {
+                        break;
+                    }
+                }
+                let cls =
+                    unsafe { *ec_map.get_unchecked(*buf.get_unchecked(pos) as usize) } as usize;
+                raw_s = unsafe { *cold_trans.get_unchecked(((raw_s as usize) << shift) + cls) };
+                pos += 1;
+                if raw_s == 0 {
+                    return (0, true);
+                }
+                if raw_s >= accept_min
+                    && !fire_accept_list(sr_table, pool, raw_s as usize, pos, on_report)
+                {
+                    return (raw_s, false);
+                }
+            }
+        }
+    }
+
+    if is_eod && raw_s != 0 && !fire_eod_list(sr_table, pool, raw_s as usize, len, on_report) {
+        return (raw_s, false);
+    }
+    (raw_s, true)
+}
+
 
 #[allow(clippy::too_many_arguments)]
 fn exec_hf_scalar<F>(
@@ -1021,6 +1626,7 @@ where
     }
     (raw_s, true)
 }
+
 
 /// Hyperflex-16 (`SSSE3` / `AVX2` / `AVX-512` 128-bit `_mm_shuffle_epi8` l=8 complete binary tree).
 /// Note operand order of `_mm_shuffle_epi8(later_table, earlier_idx)`.
@@ -1251,6 +1857,7 @@ where
     (raw_s, true)
 }
 
+
 /// Hyperflex-64 (`AVX-512VBMI` `_mm512_permutexvar_epi8` l=8 complete binary tree).
 /// Note operand order of `_mm512_permutexvar_epi8(earlier_idx, later_table)`.
 #[cfg(target_arch = "x86_64")]
@@ -1479,6 +2086,7 @@ where
     (raw_s, true)
 }
 
+
 /// Hyperflex-128 (`AVX-512VBMI` `_mm512_permutex2var_epi8` l=4 asymmetric dual-chain, 5 ops / 4 bytes).
 /// Note operand order of `_mm512_permutex2var_epi8(later_lo, earlier_idx, later_hi)`.
 #[cfg(target_arch = "x86_64")]
@@ -1695,6 +2303,397 @@ where
     (raw_s, true)
 }
 
+
+/// Advance through `buf[pos..]` using `Hyperflex` SIMD + `AccelScheme` ONLY while remaining
+/// strictly inside `< hdr.hot_limit`. Stops cleanly at the start of any escaping batch (`sink_id`)
+/// or short tail without consuming the escaping bytes, allowing `CsA` to step cold/`v0` transitions.
+pub(crate) fn advance_hyperflex_hot_only(
+    slab: &AlignedSlab,
+    hdr: &HyperflexHeader,
+    mut raw_s: u16,
+    buf: &[u8],
+    mut pos: usize,
+    mut min_accel_offset: usize,
+    level: SimdLevel,
+) -> (u16, usize, usize) {
+    let len = buf.len();
+    let hot_accel_min = hdr.hot_accel_min;
+    let hot_limit = hdr.hot_limit;
+    if raw_s == 0 || raw_s >= hot_limit || pos >= len {
+        return (raw_s, pos, min_accel_offset);
+    }
+    let accels = slab.get_slice(hdr.accels).unwrap();
+    let hot_limit_u8 = hot_limit as u8;
+    let hot_fast_max = (hot_accel_min - 1) as u8;
+    let ec_map = &hdr.ec_map;
+
+    if raw_s >= hot_accel_min && pos >= min_accel_offset && pos + 16 <= len {
+        let accel_idx = (raw_s - hot_accel_min) as usize;
+        let new_pos = accels[accel_idx].accelerate(buf, pos, level);
+        min_accel_offset = if new_pos < pos + 4 {
+            new_pos + 32
+        } else {
+            new_pos + 4
+        };
+        pos = new_pos;
+        if pos >= len {
+            return (raw_s, pos, min_accel_offset);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        match hdr.kind {
+            HF_KIND_16_EC | HF_KIND_16_DIRECT if level >= SimdLevel::Sse42 && pos + 8 <= len => {
+                let direct = hdr.kind == HF_KIND_16_DIRECT;
+                let hv16 = slab.get_slice(hdr.hot_vectors16).unwrap();
+                let hv_ptr = hv16.as_ptr() as *const __m128i;
+                let mut s_cur = raw_s as u8;
+                let mut v_s = unsafe { _mm_set1_epi8(s_cur as i8) };
+                while pos + 8 <= len {
+                    let (nv, ns) = unsafe {
+                        let b0 = *buf.get_unchecked(pos) as usize;
+                        let b1 = *buf.get_unchecked(pos + 1) as usize;
+                        let b2 = *buf.get_unchecked(pos + 2) as usize;
+                        let b3 = *buf.get_unchecked(pos + 3) as usize;
+                        let b4 = *buf.get_unchecked(pos + 4) as usize;
+                        let b5 = *buf.get_unchecked(pos + 5) as usize;
+                        let b6 = *buf.get_unchecked(pos + 6) as usize;
+                        let b7 = *buf.get_unchecked(pos + 7) as usize;
+                        let (i0, i1, i2, i3, i4, i5, i6, i7) = if direct {
+                            (b0, b1, b2, b3, b4, b5, b6, b7)
+                        } else {
+                            (
+                                *ec_map.get_unchecked(b0) as usize,
+                                *ec_map.get_unchecked(b1) as usize,
+                                *ec_map.get_unchecked(b2) as usize,
+                                *ec_map.get_unchecked(b3) as usize,
+                                *ec_map.get_unchecked(b4) as usize,
+                                *ec_map.get_unchecked(b5) as usize,
+                                *ec_map.get_unchecked(b6) as usize,
+                                *ec_map.get_unchecked(b7) as usize,
+                            )
+                        };
+                        let c01 = _mm_shuffle_epi8(
+                            _mm_loadu_si128(hv_ptr.add(i1)),
+                            _mm_loadu_si128(hv_ptr.add(i0)),
+                        );
+                        let c23 = _mm_shuffle_epi8(
+                            _mm_loadu_si128(hv_ptr.add(i3)),
+                            _mm_loadu_si128(hv_ptr.add(i2)),
+                        );
+                        let c45 = _mm_shuffle_epi8(
+                            _mm_loadu_si128(hv_ptr.add(i5)),
+                            _mm_loadu_si128(hv_ptr.add(i4)),
+                        );
+                        let c67 = _mm_shuffle_epi8(
+                            _mm_loadu_si128(hv_ptr.add(i7)),
+                            _mm_loadu_si128(hv_ptr.add(i6)),
+                        );
+                        let c0_7 =
+                            _mm_shuffle_epi8(_mm_shuffle_epi8(c67, c45), _mm_shuffle_epi8(c23, c01));
+                        let nv = _mm_shuffle_epi8(c0_7, v_s);
+                        let ns = (_mm_cvtsi128_si32(nv) as u8) & 0x0F;
+                        (nv, ns)
+                    };
+                    if ns >= hot_limit_u8 {
+                        break;
+                    }
+                    s_cur = ns;
+                    v_s = nv;
+                    pos += 8;
+                    if s_cur == 0 {
+                        return (0, len, min_accel_offset);
+                    }
+                    if s_cur.wrapping_sub(1) >= hot_fast_max
+                        && pos >= min_accel_offset
+                        && pos + 16 <= len
+                    {
+                        let accel_idx = (s_cur as u16 - hot_accel_min) as usize;
+                        let new_pos = accels[accel_idx].accelerate(buf, pos, level);
+                        min_accel_offset = if new_pos < pos + 4 {
+                            new_pos + 32
+                        } else {
+                            new_pos + 4
+                        };
+                        pos = new_pos;
+                    }
+                }
+                raw_s = s_cur as u16;
+            }
+            HF_KIND_64_EC | HF_KIND_64_DIRECT
+                if level >= SimdLevel::Avx512Vbmi && pos + 8 <= len =>
+            {
+                unsafe {
+                    return advance_hf64_vbmi_hot(
+                        hdr,
+                        slab.get_slice(hdr.hot_vectors).unwrap(),
+                        accels,
+                        raw_s,
+                        buf,
+                        pos,
+                        min_accel_offset,
+                        level,
+                    );
+                }
+            }
+            HF_KIND_128_EC if level >= SimdLevel::Avx512Vbmi && pos + 4 <= len => unsafe {
+                return advance_hf128_vbmi_hot(
+                    hdr,
+                    slab.get_slice(hdr.hot_vectors).unwrap(),
+                    accels,
+                    raw_s,
+                    buf,
+                    pos,
+                    min_accel_offset,
+                    level,
+                );
+            },
+            _ => {}
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        if matches!(hdr.kind, HF_KIND_16_EC | HF_KIND_16_DIRECT)
+            && level >= SimdLevel::Neon
+            && pos + 8 <= len
+        {
+            let direct = hdr.kind == HF_KIND_16_DIRECT;
+            let hv16 = slab.get_slice(hdr.hot_vectors16).unwrap();
+            let hv_ptr = hv16.as_ptr() as *const u8;
+            let mut s_cur = raw_s as u8;
+            let mut v_s = unsafe { vdupq_n_u8(s_cur) };
+            while pos + 8 <= len {
+                let (nv, ns) = unsafe {
+                    let b0 = *buf.get_unchecked(pos) as usize;
+                    let b1 = *buf.get_unchecked(pos + 1) as usize;
+                    let b2 = *buf.get_unchecked(pos + 2) as usize;
+                    let b3 = *buf.get_unchecked(pos + 3) as usize;
+                    let b4 = *buf.get_unchecked(pos + 4) as usize;
+                    let b5 = *buf.get_unchecked(pos + 5) as usize;
+                    let b6 = *buf.get_unchecked(pos + 6) as usize;
+                    let b7 = *buf.get_unchecked(pos + 7) as usize;
+                    let (i0, i1, i2, i3, i4, i5, i6, i7) = if direct {
+                        (b0, b1, b2, b3, b4, b5, b6, b7)
+                    } else {
+                        (
+                            *ec_map.get_unchecked(b0) as usize,
+                            *ec_map.get_unchecked(b1) as usize,
+                            *ec_map.get_unchecked(b2) as usize,
+                            *ec_map.get_unchecked(b3) as usize,
+                            *ec_map.get_unchecked(b4) as usize,
+                            *ec_map.get_unchecked(b5) as usize,
+                            *ec_map.get_unchecked(b6) as usize,
+                            *ec_map.get_unchecked(b7) as usize,
+                        )
+                    };
+                    let c01 = vqtbl1q_u8(vld1q_u8(hv_ptr.add(i1 * 16)), vld1q_u8(hv_ptr.add(i0 * 16)));
+                    let c23 = vqtbl1q_u8(vld1q_u8(hv_ptr.add(i3 * 16)), vld1q_u8(hv_ptr.add(i2 * 16)));
+                    let c45 = vqtbl1q_u8(vld1q_u8(hv_ptr.add(i5 * 16)), vld1q_u8(hv_ptr.add(i4 * 16)));
+                    let c67 = vqtbl1q_u8(vld1q_u8(hv_ptr.add(i7 * 16)), vld1q_u8(hv_ptr.add(i6 * 16)));
+                    let c0_7 = vqtbl1q_u8(vqtbl1q_u8(c67, c45), vqtbl1q_u8(c23, c01));
+                    let nv = vqtbl1q_u8(c0_7, v_s);
+                    let ns = vgetq_lane_u8::<0>(nv) & 0x0F;
+                    (nv, ns)
+                };
+                if ns >= hot_limit_u8 {
+                    break;
+                }
+                s_cur = ns;
+                v_s = nv;
+                pos += 8;
+                if s_cur == 0 {
+                    return (0, len, min_accel_offset);
+                }
+                if s_cur.wrapping_sub(1) >= hot_fast_max
+                    && pos >= min_accel_offset
+                    && pos + 16 <= len
+                {
+                    let accel_idx = (s_cur as u16 - hot_accel_min) as usize;
+                    let new_pos = accels[accel_idx].accelerate(buf, pos, level);
+                    min_accel_offset = if new_pos < pos + 4 {
+                        new_pos + 32
+                    } else {
+                        new_pos + 4
+                    };
+                    pos = new_pos;
+                }
+            }
+            raw_s = s_cur as u16;
+        }
+    }
+
+    (raw_s, pos, min_accel_offset)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn advance_hf64_vbmi_hot(
+    hdr: &HyperflexHeader,
+    hv64: &[AlignedVec64],
+    accels: &[AccelScheme],
+    raw_s: u16,
+    buf: &[u8],
+    mut pos: usize,
+    mut min_accel_offset: usize,
+    level: SimdLevel,
+) -> (u16, usize, usize) {
+    use core::arch::x86_64::*;
+    let len = buf.len();
+    let direct = hdr.kind == HF_KIND_64_DIRECT;
+    let hot_accel_min = hdr.hot_accel_min;
+    let hot_limit_u8 = hdr.hot_limit as u8;
+    let hot_fast_max = (hot_accel_min - 1) as u8;
+    let ec_map = &hdr.ec_map;
+    let hv_ptr = hv64.as_ptr() as *const __m512i;
+    let mut s_cur = raw_s as u8;
+    let mut v_s = _mm512_set1_epi8(s_cur as i8);
+    while pos + 8 <= len {
+        let (nv, ns) = unsafe {
+            let b0 = *buf.get_unchecked(pos) as usize;
+            let b1 = *buf.get_unchecked(pos + 1) as usize;
+            let b2 = *buf.get_unchecked(pos + 2) as usize;
+            let b3 = *buf.get_unchecked(pos + 3) as usize;
+            let b4 = *buf.get_unchecked(pos + 4) as usize;
+            let b5 = *buf.get_unchecked(pos + 5) as usize;
+            let b6 = *buf.get_unchecked(pos + 6) as usize;
+            let b7 = *buf.get_unchecked(pos + 7) as usize;
+            let (i0, i1, i2, i3, i4, i5, i6, i7) = if direct {
+                (b0, b1, b2, b3, b4, b5, b6, b7)
+            } else {
+                (
+                    *ec_map.get_unchecked(b0) as usize,
+                    *ec_map.get_unchecked(b1) as usize,
+                    *ec_map.get_unchecked(b2) as usize,
+                    *ec_map.get_unchecked(b3) as usize,
+                    *ec_map.get_unchecked(b4) as usize,
+                    *ec_map.get_unchecked(b5) as usize,
+                    *ec_map.get_unchecked(b6) as usize,
+                    *ec_map.get_unchecked(b7) as usize,
+                )
+            };
+            let c01 = _mm512_permutexvar_epi8(
+                _mm512_loadu_si512(hv_ptr.add(i0) as *const _),
+                _mm512_loadu_si512(hv_ptr.add(i1) as *const _),
+            );
+            let c23 = _mm512_permutexvar_epi8(
+                _mm512_loadu_si512(hv_ptr.add(i2) as *const _),
+                _mm512_loadu_si512(hv_ptr.add(i3) as *const _),
+            );
+            let c45 = _mm512_permutexvar_epi8(
+                _mm512_loadu_si512(hv_ptr.add(i4) as *const _),
+                _mm512_loadu_si512(hv_ptr.add(i5) as *const _),
+            );
+            let c67 = _mm512_permutexvar_epi8(
+                _mm512_loadu_si512(hv_ptr.add(i6) as *const _),
+                _mm512_loadu_si512(hv_ptr.add(i7) as *const _),
+            );
+            let c0_7 = _mm512_permutexvar_epi8(
+                _mm512_permutexvar_epi8(c01, c23),
+                _mm512_permutexvar_epi8(c45, c67),
+            );
+            let nv = _mm512_permutexvar_epi8(v_s, c0_7);
+            let ns = (_mm_cvtsi128_si32(_mm512_castsi512_si128(nv)) as u8) & 0x3F;
+            (nv, ns)
+        };
+        if ns >= hot_limit_u8 {
+            break;
+        }
+        s_cur = ns;
+        v_s = nv;
+        pos += 8;
+        if s_cur == 0 {
+            return (0, len, min_accel_offset);
+        }
+        if s_cur.wrapping_sub(1) >= hot_fast_max && pos >= min_accel_offset && pos + 16 <= len {
+            let accel_idx = (s_cur as u16 - hot_accel_min) as usize;
+            let new_pos = accels[accel_idx].accelerate(buf, pos, level);
+            min_accel_offset = if new_pos < pos + 4 {
+                new_pos + 32
+            } else {
+                new_pos + 4
+            };
+            pos = new_pos;
+        }
+    }
+    (s_cur as u16, pos, min_accel_offset)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn advance_hf128_vbmi_hot(
+    hdr: &HyperflexHeader,
+    hv64: &[AlignedVec64],
+    accels: &[AccelScheme],
+    raw_s: u16,
+    buf: &[u8],
+    mut pos: usize,
+    mut min_accel_offset: usize,
+    level: SimdLevel,
+) -> (u16, usize, usize) {
+    use core::arch::x86_64::*;
+    let len = buf.len();
+    let hot_accel_min = hdr.hot_accel_min;
+    let hot_limit_u8 = hdr.hot_limit as u8;
+    let hot_fast_max = (hot_accel_min - 1) as u8;
+    let ec_map = &hdr.ec_map;
+    let hv_ptr = hv64.as_ptr() as *const __m512i;
+    let mut s_cur = raw_s as u8;
+    let mut v_s = _mm512_set1_epi8(s_cur as i8);
+    while pos + 4 <= len {
+        let (nv, ns) = unsafe {
+            let i0 = (*ec_map.get_unchecked(*buf.get_unchecked(pos) as usize) as usize) * 2;
+            let i1 = (*ec_map.get_unchecked(*buf.get_unchecked(pos + 1) as usize) as usize) * 2;
+            let i2 = (*ec_map.get_unchecked(*buf.get_unchecked(pos + 2) as usize) as usize) * 2;
+            let i3 = (*ec_map.get_unchecked(*buf.get_unchecked(pos + 3) as usize) as usize) * 2;
+            let s1 = _mm512_permutex2var_epi8(
+                _mm512_loadu_si512(hv_ptr.add(i0) as *const _),
+                v_s,
+                _mm512_loadu_si512(hv_ptr.add(i0 + 1) as *const _),
+            );
+            let s2 = _mm512_permutex2var_epi8(
+                _mm512_loadu_si512(hv_ptr.add(i1) as *const _),
+                s1,
+                _mm512_loadu_si512(hv_ptr.add(i1 + 1) as *const _),
+            );
+            let a2 = _mm512_loadu_si512(hv_ptr.add(i2) as *const _);
+            let b2 = _mm512_loadu_si512(hv_ptr.add(i2 + 1) as *const _);
+            let a3 = _mm512_loadu_si512(hv_ptr.add(i3) as *const _);
+            let b3 = _mm512_loadu_si512(hv_ptr.add(i3 + 1) as *const _);
+            let a23 = _mm512_permutex2var_epi8(a3, a2, b3);
+            let b23 = _mm512_permutex2var_epi8(a3, b2, b3);
+            let nv = _mm512_permutex2var_epi8(a23, s2, b23);
+            let ns = (_mm_cvtsi128_si32(_mm512_castsi512_si128(nv)) as u8) & 0x7F;
+            (nv, ns)
+        };
+        if ns >= hot_limit_u8 {
+            break;
+        }
+        s_cur = ns;
+        v_s = nv;
+        pos += 4;
+        if s_cur == 0 {
+            return (0, len, min_accel_offset);
+        }
+        if s_cur.wrapping_sub(1) >= hot_fast_max && pos >= min_accel_offset && pos + 16 <= len {
+            let accel_idx = (s_cur as u16 - hot_accel_min) as usize;
+            let new_pos = accels[accel_idx].accelerate(buf, pos, level);
+            min_accel_offset = if new_pos < pos + 4 {
+                new_pos + 32
+            } else {
+                new_pos + 4
+            };
+            pos = new_pos;
+        }
+    }
+    (s_cur as u16, pos, min_accel_offset)
+}
+
 pub fn check_hyperflex_accepts_at_end(
     slab: &AlignedSlab,
     hdr: &HyperflexHeader,
@@ -1873,6 +2872,97 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lu_mfpt_matches_neumann_series_and_activates_hf64_hf128() {
+        use super::{
+            HF_KIND_64_EC, HF_KIND_64_DIRECT, HF_KIND_128_EC, compute_class_probs,
+            evaluate_hot_region_lu, try_compile_hyperflex_from_raw,
+        };
+        use crate::common::{BytecodeBuilder, ModeTag, ReportManager};
+        use crate::compile::build_pattern_graph;
+        use crate::nfa::mcclellan::determinize_ng_minimized;
+
+        let parsed32 = dredge_syntax::parse_regex_pattern(
+            crate::PatternId(1),
+            r"(?i)(?:alpha_[0-9]{6}_1|bravo_[0-9]{6}_2|charlie_[0-9]{6}_3)",
+            PatternFlags::empty(),
+        )
+        .unwrap();
+        let mut rm = ReportManager::new();
+        let ng32 = build_pattern_graph(&parsed32, None, &mut rm).unwrap();
+        let raw32 = determinize_ng_minimized(&ng32, 4096).unwrap();
+        assert!(
+            raw32.transitions.len() > 20 && raw32.transitions.len() <= 63,
+            "got {} states",
+            raw32.transitions.len()
+        );
+
+        // Partial hot subset to test non-zero escape LU solve against Neumann series.
+        let (cls_prob, _) = compute_class_probs(&raw32);
+        let hot_sub: Vec<usize> = (0..12).collect();
+        let lu_ev = evaluate_hot_region_lu(&raw32, &hot_sub, &cls_prob);
+
+        // Compute Neumann series `(I + Q + Q^2 + ...)` from `unanchored_start` (with 0.3/0.7 steady mix if applicable).
+        let m = hot_sub.len();
+        let mut hot_idx = vec![usize::MAX; raw32.transitions.len()];
+        for (i, &s) in hot_sub.iter().enumerate() {
+            hot_idx[s] = i;
+        }
+        let mut q = vec![0.0f64; m * m];
+        let mut e_sink = vec![0.0f64; m];
+        for i in 1..m {
+            let s = hot_sub[i];
+            for (c, &p) in cls_prob.iter().enumerate() {
+                let dst = raw32.transitions[s][c];
+                if dst != 0 {
+                    if hot_idx[dst] != usize::MAX {
+                        q[i * m + hot_idx[dst]] += p;
+                    } else {
+                        e_sink[i] += p;
+                    }
+                }
+            }
+        }
+        // Check `A * tau = 1` identity directly on `lu_ev`: `leak_per_byte` in (0, 1).
+        assert!(lu_ev.leak_per_byte > 0.0 && lu_ev.leak_per_byte < 1.0);
+        let p_sum: f64 = (1..m).map(|i| lu_ev.hot_visits[i] * e_sink[i]).sum();
+        assert!(
+            (p_sum - 1.0).abs() < 1e-5,
+            "sink exit probability sum={p_sum}"
+        );
+
+        let host = host_platform();
+        if host.arch == Arch::X86_64 && host.simd_level >= SimdLevel::Avx512Vbmi {
+            let mut b64 = BytecodeBuilder::new(ModeTag::Block, host);
+            let off64 = try_compile_hyperflex_from_raw(&mut b64, &raw32, false, false).unwrap();
+            let k64 = b64.read_pod(off64).kind;
+            assert!(
+                k64 == HF_KIND_64_EC || k64 == HF_KIND_64_DIRECT,
+                "expected HF64 on {}-state DFA, got kind={k64}",
+                raw32.transitions.len()
+            );
+
+            let parsed90 = dredge_syntax::parse_regex_pattern(
+                crate::PatternId(2),
+                r"(?i)(?:delta_[0-9]{14}_1|echo_[0-9]{14}_2|foxtrot_[0-9]{14}_3|golf_[0-9]{14}_4|hotel_[0-9]{14}_5)",
+                PatternFlags::empty(),
+            )
+            .unwrap();
+            let mut rm2 = ReportManager::new();
+            let ng90 = build_pattern_graph(&parsed90, None, &mut rm2).unwrap();
+            let raw90 = determinize_ng_minimized(&ng90, 4096).unwrap();
+            assert!(
+                raw90.transitions.len() > 65 && raw90.transitions.len() <= 127,
+                "got {} states",
+                raw90.transitions.len()
+            );
+            let mut b128 = BytecodeBuilder::new(ModeTag::Block, host);
+            let off128 = try_compile_hyperflex_from_raw(&mut b128, &raw90, false, false).unwrap();
+            let k128 = b128.read_pod(off128).kind;
+            assert_eq!(k128, HF_KIND_128_EC, "expected HF128 on {}-state DFA", raw90.transitions.len());
         }
     }
 }

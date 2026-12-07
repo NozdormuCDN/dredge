@@ -18,6 +18,7 @@ pub enum LiteralBackend {
     Harry = 1,
     Legacy = 2,
     Fdr = 3,
+    Sync = 4,
 }
 
 #[repr(u8)]
@@ -277,6 +278,7 @@ pub struct BytecodeBuilder {
     platform: Platform,
     literal_backend: LiteralBackend,
     automaton_backend: AutomatonBackend,
+    compact_mphf: bool,
     buf: Vec<u8>,
 }
 
@@ -305,8 +307,20 @@ impl BytecodeBuilder {
             platform,
             literal_backend,
             automaton_backend,
+            compact_mphf: false,
             buf: vec![0u8; size_of::<DatabaseHeader>()],
         }
+    }
+
+    #[inline]
+    pub const fn with_compact_mphf(mut self, enable: bool) -> Self {
+        self.compact_mphf = enable;
+        self
+    }
+
+    #[inline]
+    pub const fn compact_mphf(&self) -> bool {
+        self.compact_mphf
     }
 
     #[inline]

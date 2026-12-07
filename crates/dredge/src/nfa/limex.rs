@@ -1,12 +1,11 @@
 use crate::common::{
-    AlignedSlab, ByteClassMap, BytecodeBuilder, CharReach, Offset, ReportId, SimdLevel,
-    SliceOffset,
+    AlignedSlab, ByteClassMap, BytecodeBuilder, CharReach, FlatLazyStateArena, FunnelTable, Offset,
+    ReportId, SimdLevel, SliceOffset,
 };
 use crate::compile::{NG_NUM_SPECIALS, NG_START, NG_START_DS, NgGraph};
 use crate::nfa::accel::AccelScheme;
 use crate::nfa::mcclellan::StateReportRange;
 use bytemuck::{Pod, Zeroable};
-use rustc_hash::FxHashMap;
 
 #[repr(C, align(32))]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -210,6 +209,7 @@ pub fn compile_limex(builder: &mut BytecodeBuilder, ng: &NgGraph) -> Offset<LimE
     })
 }
 
+const LAZY_CACHE_INIT_STATES: usize = 1024;
 const LAZY_CACHE_MAX_STATES: usize = 16384;
 const LAZY_OFFSET_MASK: u32 = 0x1FFF_FFFF;
 const LAZY_ACCEPT_FLAG: u32 = 0x4000_0000;
@@ -219,11 +219,9 @@ const UNKNOWN_TRANS: u32 = u32::MAX;
 #[derive(Clone, Default)]
 pub struct LazyDfaCache {
     bound_key: (usize, u32),
-    state_map: FxHashMap<(Vec<u64>, Vec<ReportId>, Vec<u64>), u32>,
-    candidates_by_state: Vec<Vec<u64>>,
-    accepts_by_state: Vec<Vec<ReportId>>,
-    eods_by_state: Vec<Vec<ReportId>>,
-    eod_entered_by_state: Vec<Vec<u64>>,
+    table: FunnelTable,
+    arena: FlatLazyStateArena,
+    tagged_by_state: Vec<u32>,
     transitions: Vec<u32>,
     anchored_id: u32,
     unanchored_id: u32,
@@ -231,6 +229,11 @@ pub struct LazyDfaCache {
 }
 
 impl LazyDfaCache {
+    pub(crate) fn prewarm(&mut self, slab: &AlignedSlab, hdr: &LimExHeader, engine_offset: u32) {
+        let accel = slab.get_pod(hdr.unanchored_accel).unwrap();
+        self.ensure_bound(slab, hdr, engine_offset, accel.is_active());
+    }
+
     fn ensure_bound(
         &mut self,
         slab: &AlignedSlab,
@@ -239,7 +242,7 @@ impl LazyDfaCache {
         accel_active: bool,
     ) {
         let key = (slab.as_bytes().as_ptr() as usize, engine_offset);
-        if self.bound_key == key && !self.candidates_by_state.is_empty() {
+        if self.bound_key == key && self.arena.state_count() > 0 {
             return;
         }
         self.reset_with(slab, hdr, key, accel_active);
@@ -252,64 +255,90 @@ impl LazyDfaCache {
         key: (usize, u32),
         accel_active: bool,
     ) {
-        self.bound_key = key;
-        self.accel_active = accel_active;
-        self.state_map.clear();
-        self.candidates_by_state.clear();
-        self.accepts_by_state.clear();
-        self.eods_by_state.clear();
-        self.eod_entered_by_state.clear();
-        self.transitions.clear();
-
         let wc = hdr.word_count as usize;
         let stride = hdr.classes.stride();
+        let init_cap = self.table.capacity().max(LAZY_CACHE_INIT_STATES);
 
-        let dead = vec![0u64; wc];
-        self.intern_state(
-            dead,
-            Vec::new(),
-            Vec::new(),
-            vec![0u64; wc],
-            stride,
-            true,
-        );
+        self.bound_key = key;
+        self.accel_active = accel_active;
+        self.table.reset(init_cap);
+        self.arena.reset(wc, init_cap);
+        self.tagged_by_state.clear();
+        self.tagged_by_state.reserve(init_cap);
+        self.transitions.clear();
+        self.transitions.reserve(init_cap * stride);
 
-        let unanch = slab.get_slice(hdr.init_unanchored).unwrap().to_vec();
-        self.unanchored_id = self.intern_state(
-            unanch,
-            Vec::new(),
-            Vec::new(),
-            vec![0u64; wc],
-            stride,
-            accel_active,
-        );
+        let zeros: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; wc];
+        self.intern_state_slices(&zeros, &[], &[], &zeros, stride, true);
 
-        let anch = slab.get_slice(hdr.init_anchored).unwrap().to_vec();
+        let unanch = slab.get_slice(hdr.init_unanchored).unwrap();
+        self.unanchored_id =
+            self.intern_state_slices(unanch, &[], &[], &zeros, stride, accel_active);
+
+        let anch = slab.get_slice(hdr.init_anchored).unwrap();
         let anch_special = anch.iter().all(|&w| w == 0);
-        self.anchored_id = self.intern_state(
-            anch,
-            Vec::new(),
-            Vec::new(),
-            vec![0u64; wc],
-            stride,
-            anch_special,
-        );
+        self.anchored_id = self.intern_state_slices(anch, &[], &[], &zeros, stride, anch_special);
     }
 
-    fn intern_state(
+    #[cold]
+    fn promote_table_to_max(&mut self, stride: usize) {
+        let max_cap = LAZY_CACHE_MAX_STATES + 16;
+        let mut bigger = FunnelTable::with_capacity(max_cap);
+        let n = self.arena.state_count() as u32;
+        for sid in 0..n {
+            let h = FlatLazyStateArena::hash_tuple(
+                self.arena.candidates(sid),
+                self.arena.accepts(sid),
+                self.arena.eod_entered(sid),
+            );
+            let _ = bigger.get_or_insert_with(h, |_| false, || sid);
+        }
+        self.table = bigger;
+        self.tagged_by_state
+            .reserve(max_cap.saturating_sub(self.tagged_by_state.len()));
+        let want_trans = max_cap * stride;
+        if self.transitions.capacity() < want_trans {
+            self.transitions
+                .reserve(want_trans - self.transitions.len());
+        }
+    }
+
+    fn intern_state_slices(
         &mut self,
-        cands: Vec<u64>,
-        accepts: Vec<ReportId>,
-        eods: Vec<ReportId>,
-        eod_entered: Vec<u64>,
+        cands: &[u64],
+        accepts: &[ReportId],
+        eods: &[ReportId],
+        eod_entered: &[u64],
         stride: usize,
         force_special: bool,
     ) -> u32 {
-        let lookup_key = (cands.clone(), accepts.clone(), eod_entered.clone());
-        if let Some(&id) = self.state_map.get(&lookup_key) {
-            return id;
+        if self.arena.state_count() + 1 >= self.table.capacity()
+            && self.table.capacity() <= LAZY_CACHE_INIT_STATES
+        {
+            self.promote_table_to_max(stride);
         }
-        let idx = self.candidates_by_state.len();
+
+        let hash = FlatLazyStateArena::hash_tuple(cands, accepts, eod_entered);
+        let next_sid = self.arena.state_count() as u32;
+        let arena_ref = &self.arena;
+
+        let (state_id, inserted) = self
+            .table
+            .get_or_insert_with(
+                hash,
+                |sid| arena_ref.matches_tuple(sid, cands, accepts, eod_entered),
+                || next_sid,
+            )
+            .expect("FunnelTable capacity >= LAZY_CACHE_MAX_STATES");
+
+        if !inserted {
+            return self.tagged_by_state[state_id as usize];
+        }
+
+        let pushed = self.arena.push_state(cands, accepts, eods, eod_entered);
+        debug_assert_eq!(pushed, state_id);
+
+        let idx = state_id as usize;
         let raw_off = (idx * stride) as u32;
         let has_acc = !accepts.is_empty();
         let is_dead = idx == 0 || cands.iter().all(|&w| w == 0);
@@ -319,13 +348,8 @@ impl LazyDfaCache {
         } else if is_dead || force_special {
             tagged |= LAZY_SPECIAL_FLAG;
         }
-        self.state_map.insert(lookup_key, tagged);
-        self.candidates_by_state.push(cands);
-        self.accepts_by_state.push(accepts);
-        self.eods_by_state.push(eods);
-        self.eod_entered_by_state.push(eod_entered);
-        self.transitions
-            .resize(self.candidates_by_state.len() * stride, UNKNOWN_TRANS);
+        self.tagged_by_state.push(tagged);
+        self.transitions.resize((idx + 1) * stride, UNKNOWN_TRANS);
         if idx == 0 {
             self.transitions[0..stride].fill(LAZY_SPECIAL_FLAG);
         }
@@ -397,6 +421,9 @@ where
     let len = buf.len();
     let mut next_cands = smallvec::SmallVec::<[u64; 16]>::new();
     let mut entered = smallvec::SmallVec::<[u64; 16]>::new();
+    let mut eod_ent = smallvec::SmallVec::<[u64; 16]>::new();
+    let mut acc_list = smallvec::SmallVec::<[ReportId; 8]>::new();
+    let mut eod_list = smallvec::SmallVec::<[ReportId; 8]>::new();
 
     while pos < len {
         // Fast 4-byte unrolled loop for normal (non-dead, non-accel, non-accept) transitions!
@@ -462,35 +489,30 @@ where
             if next_cands.len() < wc {
                 next_cands.resize(wc, 0);
                 entered.resize(wc, 0);
+                eod_ent.resize(wc, 0);
             }
-            let mut cur_idx = (cur_off >> shift) as usize;
-            if cache.candidates_by_state.len() >= LAZY_CACHE_MAX_STATES {
-                let saved_cands = cache.candidates_by_state[cur_idx].clone();
+            let mut cur_idx = ((cur_off >> shift) as usize) as u32;
+            if cache.arena.state_count() >= LAZY_CACHE_MAX_STATES {
+                let mut saved_cands = smallvec::SmallVec::<[u64; 16]>::new();
+                saved_cands.extend_from_slice(cache.arena.candidates(cur_idx));
+                let zeros: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; wc];
                 let key = cache.bound_key;
                 cache.reset_with(slab, hdr, key, accel_active);
                 unanch_id = cache.unanchored_id;
-                cur_id = cache.intern_state(
-                    saved_cands,
-                    Vec::new(),
-                    Vec::new(),
-                    vec![0u64; wc],
-                    stride,
-                    false,
-                );
-                cur_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
+                cur_id = cache.intern_state_slices(&saved_cands, &[], &[], &zeros, stride, false);
+                cur_idx = (cur_id & LAZY_OFFSET_MASK) >> shift;
             }
             step_limex_words(
                 slab,
                 hdr,
-                &cache.candidates_by_state[cur_idx],
+                cache.arena.candidates(cur_idx),
                 cls,
                 &mut next_cands,
                 &mut entered,
             );
 
-            let mut acc_list = Vec::new();
-            let mut eod_list = Vec::new();
-            let mut eod_ent = vec![0u64; wc];
+            acc_list.clear();
+            eod_list.clear();
             for w in 0..wc {
                 let mut ab = entered[w] & acc_mask[w];
                 while ab != 0 {
@@ -516,11 +538,11 @@ where
             eod_list.sort_unstable();
             eod_list.dedup();
 
-            next_id = cache.intern_state(
-                next_cands.to_vec(),
-                acc_list,
-                eod_list,
-                eod_ent,
+            next_id = cache.intern_state_slices(
+                &next_cands,
+                &acc_list,
+                &eod_list,
+                &eod_ent,
                 stride,
                 false,
             );
@@ -531,9 +553,8 @@ where
         cur_id = next_id;
         pos += 1;
         if (cur_id & LAZY_ACCEPT_FLAG) != 0 {
-            let next_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
-            let accepts = unsafe { cache.accepts_by_state.get_unchecked(next_idx) };
-            for &rep in accepts {
+            let next_idx = (cur_id & LAZY_OFFSET_MASK) >> shift;
+            for &rep in cache.arena.accepts(next_idx) {
                 if !on_report(rep, pos) {
                     return false;
                 }
@@ -542,8 +563,8 @@ where
     }
 
     if is_eod {
-        let final_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
-        for &rep in &cache.eods_by_state[final_idx] {
+        let final_idx = (cur_id & LAZY_OFFSET_MASK) >> shift;
+        for &rep in cache.arena.eods(final_idx) {
             if !on_report(rep, len) {
                 return false;
             }
@@ -617,18 +638,12 @@ where
     } else if state_candidates == anch {
         cache.anchored_id
     } else {
-        if cache.candidates_by_state.len() >= LAZY_CACHE_MAX_STATES {
+        if cache.arena.state_count() >= LAZY_CACHE_MAX_STATES {
             let key = cache.bound_key;
             cache.reset_with(slab, hdr, key, accel_active);
         }
-        cache.intern_state(
-            state_candidates.to_vec(),
-            Vec::new(),
-            Vec::new(),
-            vec![0u64; wc],
-            stride,
-            false,
-        )
+        let zeros: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; wc];
+        cache.intern_state_slices(state_candidates, &[], &[], &zeros, stride, false)
     };
 
     let mut unanch_id = cache.unanchored_id;
@@ -637,6 +652,9 @@ where
     let len = buf.len();
     let mut next_cands = smallvec::SmallVec::<[u64; 16]>::new();
     let mut entered = smallvec::SmallVec::<[u64; 16]>::new();
+    let mut eod_ent = smallvec::SmallVec::<[u64; 16]>::new();
+    let mut acc_list = smallvec::SmallVec::<[ReportId; 8]>::new();
+    let mut eod_list = smallvec::SmallVec::<[ReportId; 8]>::new();
 
     while pos < len {
         if (cur_id as i32) >= 0 && pos + 4 <= len {
@@ -707,35 +725,30 @@ where
             if next_cands.len() < wc {
                 next_cands.resize(wc, 0);
                 entered.resize(wc, 0);
+                eod_ent.resize(wc, 0);
             }
-            let mut cur_idx = (cur_off >> shift) as usize;
-            if cache.candidates_by_state.len() >= LAZY_CACHE_MAX_STATES {
-                let saved_cands = cache.candidates_by_state[cur_idx].clone();
+            let mut cur_idx = ((cur_off >> shift) as usize) as u32;
+            if cache.arena.state_count() >= LAZY_CACHE_MAX_STATES {
+                let mut saved_cands = smallvec::SmallVec::<[u64; 16]>::new();
+                saved_cands.extend_from_slice(cache.arena.candidates(cur_idx));
+                let zeros: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; wc];
                 let key = cache.bound_key;
                 cache.reset_with(slab, hdr, key, accel_active);
                 unanch_id = cache.unanchored_id;
-                cur_id = cache.intern_state(
-                    saved_cands,
-                    Vec::new(),
-                    Vec::new(),
-                    vec![0u64; wc],
-                    stride,
-                    false,
-                );
-                cur_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
+                cur_id = cache.intern_state_slices(&saved_cands, &[], &[], &zeros, stride, false);
+                cur_idx = (cur_id & LAZY_OFFSET_MASK) >> shift;
             }
             step_limex_words(
                 slab,
                 hdr,
-                &cache.candidates_by_state[cur_idx],
+                cache.arena.candidates(cur_idx),
                 cls,
                 &mut next_cands,
                 &mut entered,
             );
 
-            let mut acc_list = Vec::new();
-            let mut eod_list = Vec::new();
-            let mut eod_ent = vec![0u64; wc];
+            acc_list.clear();
+            eod_list.clear();
             for w in 0..wc {
                 let mut ab = entered[w] & acc_mask[w];
                 while ab != 0 {
@@ -761,11 +774,11 @@ where
             eod_list.sort_unstable();
             eod_list.dedup();
 
-            next_id = cache.intern_state(
-                next_cands.to_vec(),
-                acc_list,
-                eod_list,
-                eod_ent,
+            next_id = cache.intern_state_slices(
+                &next_cands,
+                &acc_list,
+                &eod_list,
+                &eod_ent,
                 stride,
                 false,
             );
@@ -776,24 +789,23 @@ where
         cur_id = next_id;
         pos += 1;
         if (cur_id & LAZY_ACCEPT_FLAG) != 0 {
-            let next_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
-            let accepts = unsafe { cache.accepts_by_state.get_unchecked(next_idx) };
-            for &rep in accepts {
+            let next_idx = (cur_id & LAZY_OFFSET_MASK) >> shift;
+            for &rep in cache.arena.accepts(next_idx) {
                 if !on_report(rep, pos) {
-                    state_candidates.copy_from_slice(&cache.candidates_by_state[next_idx]);
-                    prev_entered.copy_from_slice(&cache.eod_entered_by_state[next_idx]);
+                    state_candidates.copy_from_slice(cache.arena.candidates(next_idx));
+                    prev_entered.copy_from_slice(cache.arena.eod_entered(next_idx));
                     return false;
                 }
             }
         }
     }
 
-    let final_idx = ((cur_id & LAZY_OFFSET_MASK) >> shift) as usize;
-    state_candidates.copy_from_slice(&cache.candidates_by_state[final_idx]);
-    prev_entered.copy_from_slice(&cache.eod_entered_by_state[final_idx]);
+    let final_idx = (cur_id & LAZY_OFFSET_MASK) >> shift;
+    state_candidates.copy_from_slice(cache.arena.candidates(final_idx));
+    prev_entered.copy_from_slice(cache.arena.eod_entered(final_idx));
 
     if is_eod {
-        for &rep in &cache.eods_by_state[final_idx] {
+        for &rep in cache.arena.eods(final_idx) {
             if !on_report(rep, len) {
                 return false;
             }
@@ -1701,4 +1713,47 @@ where
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::api::{Compiler, MatchEvent, ScanControl};
+    use crate::common::{AutomatonBackend, Pattern, PatternFlags};
+
+    #[test]
+    fn lazy_dfa_funnel_arena_zero_reallocation_after_prewarm() {
+        // An unanchored bounded-gap pattern exceeding McClellan state budget compiles to LimEx.
+        let pats = [
+            Pattern::regex(
+                1,
+                r"a.{20,25}b.{15,20}c",
+                PatternFlags::SINGLEMATCH | PatternFlags::DOTALL,
+            ),
+            Pattern::regex(2, r"x[0-9a-f]{18,24}y", PatternFlags::DOTALL),
+        ];
+        let db = Compiler::new()
+            .with_automaton_backend(AutomatonBackend::Legacy)
+            .compile_block(&pats)
+            .unwrap();
+        let mut scratch = db.alloc_scratch();
+
+        let trans_cap_before = scratch.lazy_dfa.transitions.capacity();
+        let tagged_cap_before = scratch.lazy_dfa.tagged_by_state.capacity();
+        let trans_ptr_before = scratch.lazy_dfa.transitions.as_ptr();
+        assert!(trans_cap_before >= 1024);
+
+        let payload = b"zzzzzza012345678901234567890b0123456789012345cxabcdef0123456789abcdefyzzz";
+        let mut hits: Vec<MatchEvent> = Vec::new();
+        db.scan(payload, &mut scratch, |ev| {
+            hits.push(ev);
+            ScanControl::Continue
+        })
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+
+        // Zero heap reallocation during `scan()` after `alloc_scratch()` pre-warming!
+        assert_eq!(scratch.lazy_dfa.transitions.capacity(), trans_cap_before);
+        assert_eq!(scratch.lazy_dfa.tagged_by_state.capacity(), tagged_cap_before);
+        assert_eq!(scratch.lazy_dfa.transitions.as_ptr(), trans_ptr_before);
+    }
 }

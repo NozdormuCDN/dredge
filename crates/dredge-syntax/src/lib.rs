@@ -11,5 +11,5 @@ pub use parser::{
 };
 pub use types::{
     ExprExt, Expression, Pattern, PatternFlags, PatternId, SomHorizon, SomMode, ValidationError,
-    validate_flags,
+    fuse_chain_ere, validate_flags,
 };

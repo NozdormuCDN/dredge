@@ -43,9 +43,17 @@ impl NgVertex {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NgSymbolicChain {
+    pub v0: usize,
+    pub min_count: u32,
+    pub max_count: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct NgGraph {
     pub vertices: Vec<NgVertex>,
+    pub chains: Vec<NgSymbolicChain>,
 }
 
 impl Default for NgGraph {
@@ -59,7 +67,10 @@ impl NgGraph {
         let mut vertices = vec![NgVertex::empty(); NG_NUM_SPECIALS];
         vertices[NG_START_DS].reach = CharReach::all();
         vertices[NG_START_DS].succs.push(NG_START_DS);
-        Self { vertices }
+        Self {
+            vertices,
+            chains: Vec::new(),
+        }
     }
 
     pub fn add_vertex(&mut self, reach: CharReach) -> usize {
@@ -111,10 +122,47 @@ impl NgGraph {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum RawNode {
     Eps,
     Byte(CharReach),
+    Chain {
+        reach: CharReach,
+        min_count: u32,
+        max_count: u32,
+    },
+}
+
+fn try_hir_single_byte_reach(hir: &Hir) -> Option<CharReach> {
+    match hir.kind() {
+        HirKind::Literal(lit) if lit.0.len() == 1 => Some(CharReach::from_byte(lit.0[0])),
+        HirKind::Class(Class::Bytes(bcls)) => {
+            let mut r = CharReach::empty();
+            for rng in bcls.ranges() {
+                r |= CharReach::from_range(rng.start(), rng.end());
+            }
+            (!r.is_empty()).then_some(r)
+        }
+        HirKind::Class(Class::Unicode(ucls)) => {
+            let mut r = CharReach::empty();
+            for rng in ucls.ranges() {
+                if rng.end() > '\x7F' {
+                    return None;
+                }
+                r |= CharReach::from_range(rng.start() as u8, rng.end() as u8);
+            }
+            (!r.is_empty()).then_some(r)
+        }
+        HirKind::Capture(cap) => try_hir_single_byte_reach(&cap.sub),
+        HirKind::Alternation(subs) if !subs.is_empty() => {
+            let mut r = CharReach::empty();
+            for s in subs {
+                r |= try_hir_single_byte_reach(s)?;
+            }
+            (!r.is_empty()).then_some(r)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -250,6 +298,43 @@ impl RawBuilder {
                     return Ok((start, end));
                 }
                 if rep.min > 4096 || rep.max.is_some_and(|m| m > 4096) {
+                    if let Some(max_v) = rep.max
+                        && max_v <= 65535
+                        && rep.min <= max_v
+                        && let Some(reach) = try_hir_single_byte_reach(&rep.sub)
+                    {
+                        // Boundary-peeling decomposition: `B · Chain(B, m_mid, max_v - 2) · B`
+                        // isolates word-boundary and start/end assertions onto concrete outer Byte nodes.
+                        if rep.min == 0 {
+                            self.add_edge(start, end, 0);
+                        }
+                        if rep.min <= 1 {
+                            let b1 = self.add_node(RawNode::Byte(reach));
+                            self.add_edge(start, b1, 0);
+                            self.add_edge(b1, end, 0);
+                        }
+                        if rep.min <= 2 {
+                            let b2a = self.add_node(RawNode::Byte(reach));
+                            let b2b = self.add_node(RawNode::Byte(reach));
+                            self.add_edge(start, b2a, 0);
+                            self.add_edge(b2a, b2b, 0);
+                            self.add_edge(b2b, end, 0);
+                        }
+                        let m_mid = rep.min.saturating_sub(2).max(1);
+                        let n_mid = max_v - 2;
+                        let first_b = self.add_node(RawNode::Byte(reach));
+                        let mid_c = self.add_node(RawNode::Chain {
+                            reach,
+                            min_count: m_mid,
+                            max_count: n_mid,
+                        });
+                        let last_b = self.add_node(RawNode::Byte(reach));
+                        self.add_edge(start, first_b, 0);
+                        self.add_edge(first_b, mid_c, 0);
+                        self.add_edge(mid_c, last_b, 0);
+                        self.add_edge(last_b, end, 0);
+                        return Ok((start, end));
+                    }
                     return Err(CompileError::ResourceLimit {
                         id,
                         reason: "bounded repeat exceeds maximum unroll limit",
@@ -345,7 +430,7 @@ impl RawBuilder {
                 }
                 match self.nodes[edge.to] {
                     RawNode::Eps => stack.push((edge.to, next_mask)),
-                    RawNode::Byte(_) => targets.push((edge.to, next_mask)),
+                    RawNode::Byte(_) | RawNode::Chain { .. } => targets.push((edge.to, next_mask)),
                 }
             }
         }
@@ -403,7 +488,13 @@ pub fn build_pattern_graph(
     let mut ng = NgGraph::new();
     let mut raw_byte_nodes: Vec<usize> = Vec::new();
     for (idx, node) in raw.nodes.iter().enumerate() {
-        if matches!(node, RawNode::Byte(_)) {
+        if matches!(node, RawNode::Byte(_) | RawNode::Chain { .. }) {
+            if matches!(node, RawNode::Chain { .. }) && som != SomMode::None {
+                return Err(CompileError::ResourceLimit {
+                    id: parsed.id,
+                    reason: "bounded repeat exceeds maximum unroll limit",
+                });
+            }
             raw_byte_nodes.push(idx);
         }
     }
@@ -438,10 +529,16 @@ pub fn build_pattern_graph(
 
     let mut mapped: FxHashMap<usize, MappedState> = FxHashMap::default();
     for &bnode in &raw_byte_nodes {
-        let RawNode::Byte(reach) = raw.nodes[bnode] else {
-            unreachable!();
+        let (reach, chain_spec) = match raw.nodes[bnode] {
+            RawNode::Byte(r) => (r, None),
+            RawNode::Chain {
+                reach: r,
+                min_count,
+                max_count,
+            } => (r, Some((min_count, max_count))),
+            RawNode::Eps => unreachable!(),
         };
-        if needs_word_split[bnode] {
+        if needs_word_split[bnode] && chain_spec.is_none() {
             let rw = reach & word_reach;
             let rnw = reach & non_word_reach;
             let word_v = (!rw.is_empty()).then(|| ng.add_vertex(rw));
@@ -456,6 +553,14 @@ pub fn build_pattern_graph(
             );
         } else {
             let v = ng.add_vertex(reach);
+            if let Some((min_count, max_count)) = chain_spec {
+                ng.vertices[v].pinned = true;
+                ng.chains.push(NgSymbolicChain {
+                    v0: v,
+                    min_count,
+                    max_count,
+                });
+            }
             mapped.insert(
                 bnode,
                 MappedState {
@@ -616,7 +721,7 @@ pub fn build_pattern_graph(
             }
             if (mask & ASSERT_START_LF) != 0 {
                 let src_reach = match raw.nodes[bnode] {
-                    RawNode::Byte(r) => r,
+                    RawNode::Byte(r) | RawNode::Chain { reach: r, .. } => r,
                     RawNode::Eps => unreachable!(),
                 };
                 if !src_reach.contains(b'\n') {
@@ -735,6 +840,13 @@ pub fn build_pattern_graph(
 
     reduce_graph(&mut ng);
 
+    if !ng.chains.is_empty() && !crate::nfa::csa::can_compile_symbolic_chains(&ng) {
+        return Err(CompileError::ResourceLimit {
+            id: parsed.id,
+            reason: "bounded repeat exceeds maximum unroll limit",
+        });
+    }
+
     if !ng.has_reachable_accept() {
         return Err(CompileError::VacuousImpossible { id: parsed.id });
     }
@@ -783,6 +895,13 @@ pub fn merge_graphs(graphs: &[NgGraph]) -> NgGraph {
             if s != NG_START_DS {
                 merged.add_edge(NG_START_DS, map_v(s));
             }
+        }
+        for c in &g.chains {
+            merged.chains.push(NgSymbolicChain {
+                v0: map_v(c.v0),
+                min_count: c.min_count,
+                max_count: c.max_count,
+            });
         }
     }
     reduce_graph(&mut merged);
@@ -876,9 +995,24 @@ pub fn reduce_graph(ng: &mut NgGraph) {
     }
 
     ng.vertices = new_verts;
+    ng.chains.retain_mut(|c| {
+        let nv = remap[c.v0];
+        if nv == usize::MAX {
+            false
+        } else {
+            c.v0 = nv;
+            true
+        }
+    });
 
     loop {
         let cur_n = ng.vertices.len();
+        let mut is_chain_v = vec![false; cur_n];
+        for c in &ng.chains {
+            if c.v0 < cur_n {
+                is_chain_v[c.v0] = true;
+            }
+        }
         let mut sig_map: FxHashMap<
             (
                 CharReach,
@@ -895,7 +1029,7 @@ pub fn reduce_graph(ng: &mut NgGraph) {
 
         for u in NG_NUM_SPECIALS..cur_n {
             let has_self = ng.vertices[u].succs.contains(&u);
-            if has_self {
+            if has_self || is_chain_v[u] {
                 continue;
             }
             let key = (
@@ -939,5 +1073,8 @@ pub fn reduce_graph(ng: &mut NgGraph) {
             v.succs.dedup();
         }
         ng.vertices = compacted;
+        for c in &mut ng.chains {
+            c.v0 = compact_remap[c.v0];
+        }
     }
 }

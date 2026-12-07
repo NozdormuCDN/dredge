@@ -1,4 +1,5 @@
 pub mod accel;
+pub mod csa;
 pub mod hyperflex;
 pub mod lbr;
 pub mod limex;
@@ -9,6 +10,10 @@ use crate::common::{
     AlignedSlab, AutomatonBackend, BytecodeBuilder, CharReach, Offset, ReportId, SimdLevel,
 };
 use crate::compile::{NG_NUM_SPECIALS, NG_START, NG_START_DS, NgGraph};
+use crate::nfa::csa::{
+    CsaHeader, check_csa_accepts_at_end, exec_csa, exec_csa_slice, has_beneficial_csa_chain,
+    init_csa_state, try_compile_csa,
+};
 use crate::nfa::hyperflex::{
     HyperflexHeader, check_hyperflex_accepts_at_end, exec_hyperflex,
     try_compile_hyperflex_from_raw,
@@ -34,6 +39,7 @@ pub const AUTO_MCCLELLAN: u8 = 2;
 pub const AUTO_LIMEX: u8 = 3;
 pub const AUTO_SHENG64: u8 = 4;
 pub const AUTO_HYPERFLEX: u8 = 5;
+pub const AUTO_CSA: u8 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -64,7 +70,8 @@ pub(crate) fn find_single_report_plus1(ng: &NgGraph) -> u32 {
 }
 
 pub(crate) fn find_unanchored_eod_tail_len(ng: &NgGraph) -> u16 {
-    if !ng.vertices[NG_START].succs.is_empty()
+    if !ng.chains.is_empty()
+        || !ng.vertices[NG_START].succs.is_empty()
         || !ng.vertices[NG_START].accept_reports.is_empty()
         || !ng.vertices[NG_START].eod_reports.is_empty()
         || !ng.vertices[NG_START_DS].accept_reports.is_empty()
@@ -191,6 +198,141 @@ pub fn compile_automaton_root(
     compile_automaton_inner(builder, ng, 4096, 64, true)
 }
 
+pub(crate) fn compile_automaton_from_raw(
+    builder: &mut BytecodeBuilder,
+    raw: crate::nfa::mcclellan::RawDfa,
+    allow_direct: bool,
+    single_rep_plus1: u32,
+) -> Offset<AutomatonHeader> {
+    compile_automaton_from_raw_with_meta(
+        builder,
+        raw,
+        allow_direct,
+        0,
+        0,
+        0,
+        0,
+        single_rep_plus1,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_automaton_from_raw_with_meta(
+    builder: &mut BytecodeBuilder,
+    raw: crate::nfa::mcclellan::RawDfa,
+    allow_direct: bool,
+    has_req_byte: u8,
+    req_byte: u8,
+    req_caseless: u8,
+    eod_tail_len: u16,
+    single_rep_plus1: u32,
+    already_minimized: bool,
+) -> Offset<AutomatonHeader> {
+    let min_raw = if already_minimized {
+        raw
+    } else {
+        crate::nfa::mcclellan::minimize_raw_dfa(raw)
+    };
+    let auto_backend = builder.automaton_backend();
+    if auto_backend != AutomatonBackend::Legacy {
+        let force_hf = auto_backend == AutomatonBackend::Hyperflex;
+        if let Some(off) =
+            try_compile_hyperflex_from_raw(builder, &min_raw, allow_direct, force_hf)
+        {
+            return builder.push_pod(&AutomatonHeader {
+                kind: AUTO_HYPERFLEX,
+                has_req_byte,
+                req_byte,
+                req_caseless,
+                state_bytes: 2,
+                scratch_bytes: 0,
+                eod_tail_len,
+                engine_offset: off.raw_offset(),
+                single_rep_plus1,
+            });
+        }
+    } else if min_raw.transitions.len() <= 16 {
+        let off = compile_sheng_from_raw(builder, &min_raw);
+        return builder.push_pod(&AutomatonHeader {
+            kind: AUTO_SHENG,
+            has_req_byte,
+            req_byte,
+            req_caseless,
+            state_bytes: 1,
+            scratch_bytes: 0,
+            eod_tail_len,
+            engine_offset: off.raw_offset(),
+            single_rep_plus1,
+        });
+    } else if min_raw.transitions.len() <= 64
+        && builder.platform().simd_level >= SimdLevel::Avx512Vbmi
+    {
+        let off = compile_sheng64_from_raw(builder, &min_raw);
+        return builder.push_pod(&AutomatonHeader {
+            kind: AUTO_SHENG64,
+            has_req_byte,
+            req_byte,
+            req_caseless,
+            state_bytes: 1,
+            scratch_bytes: 0,
+            eod_tail_len,
+            engine_offset: off.raw_offset(),
+            single_rep_plus1,
+        });
+    }
+    let off = compile_mcclellan_from_raw(builder, &min_raw);
+    builder.push_pod(&AutomatonHeader {
+        kind: AUTO_MCCLELLAN,
+        has_req_byte,
+        req_byte,
+        req_caseless,
+        state_bytes: 2,
+        scratch_bytes: 0,
+        eod_tail_len,
+        engine_offset: off.raw_offset(),
+        single_rep_plus1,
+    })
+}
+
+pub(crate) fn compile_non_dfa_outfix(
+    builder: &mut BytecodeBuilder,
+    ng: &NgGraph,
+    det_limit: usize,
+) -> Offset<AutomatonHeader> {
+    let (has_req_byte, req_byte, req_caseless) = find_eod_free_required_accept_byte(ng);
+    let eod_tail_len = find_unanchored_eod_tail_len(ng);
+    let single_rep_plus1 = find_single_report_plus1(ng);
+    if builder.automaton_backend() != AutomatonBackend::Legacy
+        && let Some((off, state_bytes)) = try_compile_csa(builder, ng, det_limit, true)
+    {
+        return builder.push_pod(&AutomatonHeader {
+            kind: AUTO_CSA,
+            has_req_byte,
+            req_byte,
+            req_caseless,
+            state_bytes,
+            scratch_bytes: 0,
+            eod_tail_len,
+            engine_offset: off.raw_offset(),
+            single_rep_plus1,
+        });
+    }
+    let off = compile_limex(builder, ng);
+    let hdr_wc = builder.read_pod(off).word_count;
+    builder.push_pod(&AutomatonHeader {
+        kind: AUTO_LIMEX,
+        has_req_byte,
+        req_byte,
+        req_caseless,
+        state_bytes: hdr_wc * 16,
+        scratch_bytes: (hdr_wc * 24) as u16,
+        eod_tail_len,
+        engine_offset: off.raw_offset(),
+        single_rep_plus1,
+    })
+}
+
 fn compile_automaton_inner(
     builder: &mut BytecodeBuilder,
     ng: &NgGraph,
@@ -203,8 +345,45 @@ fn compile_automaton_inner(
     let single_rep_plus1 = find_single_report_plus1(ng);
     let auto_backend = builder.automaton_backend();
 
+    if !ng.chains.is_empty()
+        && let Some((off, state_bytes)) = try_compile_csa(builder, ng, 4096, allow_direct)
+    {
+        return builder.push_pod(&AutomatonHeader {
+            kind: AUTO_CSA,
+            has_req_byte,
+            req_byte,
+            req_caseless,
+            state_bytes,
+            scratch_bytes: 0,
+            eod_tail_len,
+            engine_offset: off.raw_offset(),
+            single_rep_plus1,
+        });
+    }
+
     if auto_backend != AutomatonBackend::Legacy {
-        let det_limit = max_states.max(4096);
+        let det_limit = if max_states < 64 {
+            max_states
+        } else {
+            max_states.max(4096)
+        };
+        if det_limit >= 64
+            && has_beneficial_csa_chain(ng)
+            && determinize_ng_minimized(ng, 128).is_none()
+            && let Some((off, state_bytes)) = try_compile_csa(builder, ng, det_limit, allow_direct)
+        {
+            return builder.push_pod(&AutomatonHeader {
+                kind: AUTO_CSA,
+                has_req_byte,
+                req_byte,
+                req_caseless,
+                state_bytes,
+                scratch_bytes: 0,
+                eod_tail_len,
+                engine_offset: off.raw_offset(),
+                single_rep_plus1,
+            });
+        }
         if let Some(raw) = determinize_ng_minimized(ng, det_limit) {
             let force_hf = auto_backend == AutomatonBackend::Hyperflex;
             if let Some(off) =
@@ -229,6 +408,19 @@ fn compile_automaton_inner(
                 req_byte,
                 req_caseless,
                 state_bytes: 2,
+                scratch_bytes: 0,
+                eod_tail_len,
+                engine_offset: off.raw_offset(),
+                single_rep_plus1,
+            });
+        }
+        if let Some((off, state_bytes)) = try_compile_csa(builder, ng, det_limit, allow_direct) {
+            return builder.push_pod(&AutomatonHeader {
+                kind: AUTO_CSA,
+                has_req_byte,
+                req_byte,
+                req_caseless,
+                state_bytes,
                 scratch_bytes: 0,
                 eod_tail_len,
                 engine_offset: off.raw_offset(),
@@ -390,6 +582,12 @@ where
             };
             exec_hyperflex(slab, hdr, s, run_buf, is_eod, level, &mut adj_report).1
         }
+        AUTO_CSA => {
+            let hdr = slab
+                .get_pod(Offset::<CsaHeader>::from_raw(auto.engine_offset))
+                .unwrap();
+            exec_csa_slice(slab, hdr, start_anch, run_buf, is_eod, level, &mut adj_report)
+        }
         AUTO_LIMEX => {
             let hdr = slab
                 .get_pod(Offset::<LimExHeader>::from_raw(auto.engine_offset))
@@ -460,6 +658,12 @@ pub fn init_automaton_state(
                 hdr.unanchored_start
             };
             state_buf[..2].copy_from_slice(&s.to_le_bytes());
+        }
+        AUTO_CSA => {
+            let hdr = slab
+                .get_pod(Offset::<CsaHeader>::from_raw(auto.engine_offset))
+                .unwrap();
+            init_csa_state(hdr, anchored_at_zero, state_buf);
         }
         AUTO_LIMEX => {
             let hdr = slab
@@ -550,6 +754,12 @@ where
                 exec_hyperflex(slab, hdr, cur, run_buf, is_eod, level, &mut adj_report);
             state_buf[..2].copy_from_slice(&next_s.to_le_bytes());
             ok
+        }
+        AUTO_CSA => {
+            let hdr = slab
+                .get_pod(Offset::<CsaHeader>::from_raw(auto.engine_offset))
+                .unwrap();
+            exec_csa(slab, hdr, state_buf, run_buf, is_eod, level, &mut adj_report)
         }
         AUTO_LIMEX => {
             let hdr = slab
@@ -688,6 +898,12 @@ where
                 .get_pod(Offset::<HyperflexHeader>::from_raw(auto.engine_offset))
                 .unwrap();
             exec_hyperflex(slab, hdr, hdr.anchored_start, buf, true, level, on_report).1
+        }
+        AUTO_CSA => {
+            let hdr = slab
+                .get_pod(Offset::<CsaHeader>::from_raw(auto.engine_offset))
+                .unwrap();
+            exec_csa_slice(slab, hdr, true, buf, true, level, on_report)
         }
         AUTO_LIMEX => {
             let hdr = slab
@@ -874,6 +1090,12 @@ pub fn check_dfa_accepts_at_end(
                 .get_pod(Offset::<HyperflexHeader>::from_raw(auto.engine_offset))
                 .unwrap();
             check_hyperflex_accepts_at_end(slab, hdr, window, anchored_at_zero, level)
+        }
+        AUTO_CSA => {
+            let hdr = slab
+                .get_pod(Offset::<CsaHeader>::from_raw(auto.engine_offset))
+                .unwrap();
+            check_csa_accepts_at_end(slab, hdr, window, anchored_at_zero, level)
         }
         AUTO_LIMEX => {
             let hdr = slab

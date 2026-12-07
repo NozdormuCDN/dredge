@@ -81,15 +81,22 @@ pub fn extract_const_lit_set_with_limit(
     caseless_mode: bool,
     max_branches: usize,
 ) -> Option<Vec<Vec<u8>>> {
+    let list = extract_const_lit_set_inner(hir, caseless_mode, max_branches)?;
+    if list.is_empty() || list.iter().any(Vec::is_empty) {
+        return None;
+    }
+    Some(list)
+}
+
+fn extract_const_lit_set_inner(
+    hir: &Hir,
+    caseless_mode: bool,
+    max_branches: usize,
+) -> Option<Vec<Vec<u8>>> {
     const MAX_TOTAL_LIT_BYTES: usize = 32_768;
     match hir.kind() {
-        HirKind::Literal(lit) => {
-            if lit.0.is_empty() {
-                None
-            } else {
-                Some(vec![lit.0.to_vec()])
-            }
-        }
+        HirKind::Empty => Some(vec![Vec::new()]),
+        HirKind::Literal(lit) => Some(vec![lit.0.to_vec()]),
         HirKind::Class(Class::Bytes(cls)) => {
             let mut choices: Vec<u8> = Vec::new();
             for rng in cls.ranges() {
@@ -129,7 +136,7 @@ pub fn extract_const_lit_set_with_limit(
             let mut out = Vec::new();
             let mut total_bytes = 0usize;
             for br in branches {
-                let sub = extract_const_lit_set_with_limit(br, caseless_mode, max_branches)?;
+                let sub = extract_const_lit_set_inner(br, caseless_mode, max_branches)?;
                 if out.len() + sub.len() > max_branches {
                     return None;
                 }
@@ -148,7 +155,7 @@ pub fn extract_const_lit_set_with_limit(
         HirKind::Concat(subs) => {
             let mut acc: Vec<Vec<u8>> = vec![Vec::new()];
             for s in subs {
-                let part = extract_const_lit_set_with_limit(s, caseless_mode, max_branches)?;
+                let part = extract_const_lit_set_inner(s, caseless_mode, max_branches)?;
                 if acc.len().saturating_mul(part.len()) > max_branches {
                     return None;
                 }
@@ -170,20 +177,22 @@ pub fn extract_const_lit_set_with_limit(
                 }
                 acc = next;
             }
-            acc.retain(|v| !v.is_empty());
             (!acc.is_empty()).then_some(acc)
         }
         HirKind::Capture(cap) => {
-            extract_const_lit_set_with_limit(&cap.sub, caseless_mode, max_branches)
+            extract_const_lit_set_inner(&cap.sub, caseless_mode, max_branches)
         }
         HirKind::Repetition(rep)
             if rep.min >= 1 && rep.max == Some(rep.min) && rep.min <= 64 =>
         {
-            let sub = extract_const_lit_set_with_limit(&rep.sub, caseless_mode, max_branches)?;
+            let sub = extract_const_lit_set_inner(&rep.sub, caseless_mode, max_branches)?;
             if sub.len() == 1 {
                 let mut out = Vec::with_capacity(sub[0].len() * (rep.min as usize));
                 for _ in 0..rep.min {
                     out.extend_from_slice(&sub[0]);
+                }
+                if out.len() > MAX_TOTAL_LIT_BYTES {
+                    return None;
                 }
                 Some(vec![out])
             } else {
@@ -193,7 +202,41 @@ pub fn extract_const_lit_set_with_limit(
                         return None;
                     }
                     let mut next = Vec::with_capacity(acc.len() * sub.len());
+                    let mut total_bytes = 0usize;
                     for p in &acc {
+                        for s in &sub {
+                            let mut c = Vec::with_capacity(p.len() + s.len());
+                            c.extend_from_slice(p);
+                            c.extend_from_slice(s);
+                            if !next.contains(&c) {
+                                total_bytes += c.len();
+                                if total_bytes > MAX_TOTAL_LIT_BYTES {
+                                    return None;
+                                }
+                                next.push(c);
+                            }
+                        }
+                    }
+                    acc = next;
+                }
+                Some(acc)
+            }
+        }
+        HirKind::Repetition(rep)
+            if rep.max.is_some_and(|mx| mx >= rep.min && mx <= 8) =>
+        {
+            let mx = rep.max.unwrap();
+            let sub = extract_const_lit_set_inner(&rep.sub, caseless_mode, max_branches)?;
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            let mut total_bytes = 0usize;
+            let mut cur: Vec<Vec<u8>> = vec![Vec::new()];
+            for k in 0..=mx {
+                if k > 0 {
+                    if cur.len().saturating_mul(sub.len()) > max_branches {
+                        return None;
+                    }
+                    let mut next = Vec::with_capacity(cur.len() * sub.len());
+                    for p in &cur {
                         for s in &sub {
                             let mut c = Vec::with_capacity(p.len() + s.len());
                             c.extend_from_slice(p);
@@ -203,10 +246,24 @@ pub fn extract_const_lit_set_with_limit(
                             }
                         }
                     }
-                    acc = next;
+                    cur = next;
                 }
-                Some(acc)
+                if k >= rep.min {
+                    if out.len() + cur.len() > max_branches {
+                        return None;
+                    }
+                    for item in &cur {
+                        if !out.contains(item) {
+                            total_bytes += item.len();
+                            if total_bytes > MAX_TOTAL_LIT_BYTES {
+                                return None;
+                            }
+                            out.push(item.clone());
+                        }
+                    }
+                }
             }
+            (!out.is_empty()).then_some(out)
         }
         _ => None,
     }

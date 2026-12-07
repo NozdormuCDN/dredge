@@ -164,6 +164,122 @@ impl Scratch {
         if self.auto_scratch.len() < req_words {
             self.auto_scratch.resize(req_words, 0);
         }
+        match root.engine_kind {
+            ROOT_KIND_AUTOMATON => {
+                let auto = db
+                    .slab
+                    .get_pod(Offset::<AutomatonHeader>::from_raw(root.engine_offset))
+                    .unwrap();
+                if auto.kind == crate::nfa::AUTO_LIMEX {
+                    let lhdr = db
+                        .slab
+                        .get_pod(Offset::<crate::nfa::limex::LimExHeader>::from_raw(
+                            auto.engine_offset,
+                        ))
+                        .unwrap();
+                    self.lazy_dfa.prewarm(&db.slab, lhdr, auto.engine_offset);
+                }
+            }
+            ROOT_KIND_ROSE => {
+                let rose = db
+                    .slab
+                    .get_pod(Offset::<RoseHeader>::from_raw(root.engine_offset))
+                    .unwrap();
+                let outfixes = if rose.outfixes.is_empty() {
+                    &[][..]
+                } else {
+                    db.slab.get_slice(rose.outfixes).unwrap()
+                };
+                let suffixes = if rose.suffixes.is_empty() {
+                    &[][..]
+                } else {
+                    db.slab.get_slice(rose.suffixes).unwrap()
+                };
+                let anch_autos = if rose.anchored_autos.is_empty() {
+                    &[][..]
+                } else {
+                    db.slab.get_slice(rose.anchored_autos).unwrap()
+                };
+                let lbrs = if rose.lbr_chains.is_empty() {
+                    &[][..]
+                } else {
+                    db.slab.get_slice(rose.lbr_chains).unwrap()
+                };
+
+                let total_lazy_slots = outfixes.len() + suffixes.len() + anch_autos.len();
+                if self.rose_lazy_caches.len() < total_lazy_slots {
+                    self.rose_lazy_caches
+                        .resize_with(total_lazy_slots, LazyDfaCache::default);
+                }
+                for (i, hdr) in outfixes.iter().enumerate() {
+                    if hdr.kind == crate::nfa::AUTO_LIMEX {
+                        let lhdr = db
+                            .slab
+                            .get_pod(Offset::<crate::nfa::limex::LimExHeader>::from_raw(
+                                hdr.engine_offset,
+                            ))
+                            .unwrap();
+                        self.rose_lazy_caches[i].prewarm(&db.slab, lhdr, hdr.engine_offset);
+                    }
+                }
+                let suf_base = outfixes.len();
+                for (i, se) in suffixes.iter().enumerate() {
+                    if se.has_auto != 0 && se.auto.kind == crate::nfa::AUTO_LIMEX {
+                        let lhdr = db
+                            .slab
+                            .get_pod(Offset::<crate::nfa::limex::LimExHeader>::from_raw(
+                                se.auto.engine_offset,
+                            ))
+                            .unwrap();
+                        self.rose_lazy_caches[suf_base + i].prewarm(
+                            &db.slab,
+                            lhdr,
+                            se.auto.engine_offset,
+                        );
+                    }
+                }
+                let anch_base = suf_base + suffixes.len();
+                for (i, hdr) in anch_autos.iter().enumerate() {
+                    if hdr.kind == crate::nfa::AUTO_LIMEX {
+                        let lhdr = db
+                            .slab
+                            .get_pod(Offset::<crate::nfa::limex::LimExHeader>::from_raw(
+                                hdr.engine_offset,
+                            ))
+                            .unwrap();
+                        self.rose_lazy_caches[anch_base + i].prewarm(
+                            &db.slab,
+                            lhdr,
+                            hdr.engine_offset,
+                        );
+                    }
+                }
+
+                if self.lbr_slot_map.len() < lbrs.len() {
+                    self.lbr_slot_map.resize(lbrs.len(), u32::MAX);
+                }
+                if self.lbr_active_pool.capacity() < lbrs.len() * 2 {
+                    self.lbr_active_pool
+                        .reserve(lbrs.len() * 2 - self.lbr_active_pool.len());
+                }
+                if self.lbr_touched.capacity() < lbrs.len() {
+                    self.lbr_touched
+                        .reserve(lbrs.len() - self.lbr_touched.len());
+                }
+                if self.raw_hits.capacity() < 64 {
+                    self.raw_hits.reserve(64 - self.raw_hits.len());
+                }
+                if self.spawned_suffixes.capacity() < 32 {
+                    self.spawned_suffixes
+                        .reserve(32 - self.spawned_suffixes.len());
+                }
+                if self.active_suffixes.capacity() < 16 {
+                    self.active_suffixes
+                        .reserve(16 - self.active_suffixes.len());
+                }
+            }
+            _ => {}
+        }
         self.bound = true;
     }
 }
@@ -685,6 +801,7 @@ pub struct Compiler {
     platform: Platform,
     literal_backend: LiteralBackend,
     automaton_backend: AutomatonBackend,
+    compact_mphf: bool,
 }
 
 impl Default for Compiler {
@@ -699,6 +816,7 @@ impl Compiler {
             platform: host_platform(),
             literal_backend: LiteralBackend::Auto,
             automaton_backend: AutomatonBackend::Auto,
+            compact_mphf: false,
         }
     }
 
@@ -714,6 +832,11 @@ impl Compiler {
 
     pub fn with_automaton_backend(mut self, backend: AutomatonBackend) -> Self {
         self.automaton_backend = backend;
+        self
+    }
+
+    pub fn with_compact_mphf(mut self, enable: bool) -> Self {
+        self.compact_mphf = enable;
         self
     }
 
@@ -773,7 +896,10 @@ impl Compiler {
             || patterns.iter().any(|p| {
                 matches!(p.expression, Expression::Logical(_))
                     || p.flags.intersects(
-                        PatternFlags::COMBINATION | PatternFlags::SOM_LEFTMOST | PatternFlags::QUIET,
+                        PatternFlags::COMBINATION
+                            | PatternFlags::SOM_LEFTMOST
+                            | PatternFlags::QUIET
+                            | PatternFlags::EXTENDED_BOOL,
                     )
                     || p.ext.is_some_and(|e| {
                         e.edit_distance.is_some()
@@ -788,9 +914,11 @@ impl Compiler {
 
         match self.compile_automata_pipeline(patterns, mode, horizon) {
             Ok(slab) => Ok(slab),
-            Err(CompileError::ResourceLimit { .. }) => {
-                self.compile_rose_pipeline(patterns, mode, horizon)
-            }
+            Err(
+                CompileError::ResourceLimit { .. }
+                | CompileError::Unsupported { .. }
+                | CompileError::Syntax { .. },
+            ) => self.compile_rose_pipeline(patterns, mode, horizon),
             Err(e) => Err(e),
         }
     }
@@ -807,7 +935,8 @@ impl Compiler {
             self.platform,
             self.literal_backend,
             self.automaton_backend,
-        );
+        )
+        .with_compact_mphf(self.compact_mphf);
         let artifacts = compile_rose(&mut builder, patterns, &mut rm, self.platform)?;
         let rose_hdr = *builder.peek_pod(artifacts.rose_offset);
         let packed_reports = rm.to_packed_vec();
@@ -856,8 +985,9 @@ impl Compiler {
     ) -> Result<Option<AlignedSlab>, CompileError> {
         if patterns.iter().any(|p| {
             matches!(p.expression, Expression::Logical(_))
-                || p.flags
-                    .intersects(PatternFlags::COMBINATION | PatternFlags::QUIET)
+                || p.flags.intersects(
+                    PatternFlags::COMBINATION | PatternFlags::QUIET | PatternFlags::EXTENDED_BOOL,
+                )
                 || p.ext
                     .is_some_and(|e| e.edit_distance.is_some() || e.hamming_distance.is_some())
         }) {
@@ -928,13 +1058,9 @@ impl Compiler {
                     }
                 }
                 Expression::Regex(expr_str) => {
-                    let parsed =
-                        parse_regex_pattern(pat.id, expr_str, pat.flags).map_err(|e| {
-                            CompileError::Syntax {
-                                id: pat.id,
-                                message: e.to_string(),
-                            }
-                        })?;
+                    let Ok(parsed) = parse_regex_pattern(pat.id, expr_str, pat.flags) else {
+                        return Ok(None);
+                    };
                     let Some(exact_lits) = is_pure_unanchored_exact_literals(&parsed) else {
                         return Ok(None);
                     };
@@ -1021,7 +1147,8 @@ impl Compiler {
             self.platform,
             self.literal_backend,
             self.automaton_backend,
-        );
+        )
+        .with_compact_mphf(self.compact_mphf);
         let hwlm_off = if lits.is_empty() {
             Offset::null()
         } else {
@@ -1127,7 +1254,8 @@ impl Compiler {
             self.platform,
             self.literal_backend,
             self.automaton_backend,
-        );
+        )
+        .with_compact_mphf(self.compact_mphf);
         let auto_off = crate::nfa::compile_automaton_root(&mut builder, &merged);
         let packed_reports = rm.to_packed_vec();
         let reports_off = builder.push_slice(&packed_reports);

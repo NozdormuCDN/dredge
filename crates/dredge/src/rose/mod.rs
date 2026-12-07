@@ -5,6 +5,11 @@ use crate::common::{
     BytecodeBuilder, CharReach, CompileError, MmBitLayout, MmBitView, ModeTag, Offset, Platform,
     ReportId, ReportKind, ReportManager, SliceOffset,
 };
+use crate::compile::eba::{
+    self, EbaError, LookKind, RegArena, RegId, compile_eba_raw_dfa_with_reports, extract_lnf,
+    is_end_offset_subsumed, is_unanchored_subsumed, lower_block_boolean_lookaround, lower_hir,
+    parse_extended_regex, parse_pcre_lookaround_regex,
+};
 use crate::compile::{
     NG_NUM_SPECIALS, NG_START, NG_START_DS, NgGraph, apply_fuzzy_graph, build_pattern_graph,
     merge_graphs,
@@ -87,6 +92,9 @@ pub struct SuffixEntry {
 }
 
 fn compute_anchored_dag_max_span(sg: &NgGraph) -> u32 {
+    if !sg.chains.is_empty() {
+        return u32::MAX;
+    }
     let n = sg.vertices.len();
     if n <= NG_NUM_SPECIALS || n > 2048 {
         return u32::MAX;
@@ -288,6 +296,337 @@ fn can_decompose_single(parsed: &ParsedRegex, ext: Option<ExprExt>, mode: ModeTa
         return true;
     }
     try_extract_leftfix_trigger(parsed, ext, mode, &mut trial_rm).is_some()
+}
+
+fn collect_logical_refs(op: &LogicalOp, out: &mut rustc_hash::FxHashSet<PatternId>) {
+    match op {
+        LogicalOp::Term(pid) => {
+            out.insert(*pid);
+        }
+        LogicalOp::Not(inner) => collect_logical_refs(inner, out),
+        LogicalOp::And(items) | LogicalOp::Or(items) => {
+            for item in items {
+                collect_logical_refs(item, out);
+            }
+        }
+    }
+}
+
+fn simplify_logical_ast(
+    op: LogicalOp,
+    arena: &mut RegArena,
+    reg_map: &FxHashMap<PatternId, RegId>,
+) -> LogicalOp {
+    match op {
+        LogicalOp::Term(pid) => LogicalOp::Term(pid),
+        LogicalOp::Not(inner) => LogicalOp::Not(Box::new(simplify_logical_ast(*inner, arena, reg_map))),
+        LogicalOp::Or(items) => {
+            let mut simplified: Vec<LogicalOp> = items
+                .into_iter()
+                .map(|x| simplify_logical_ast(x, arena, reg_map))
+                .collect();
+            if simplified.len() <= 16 {
+                let mut drop_flags = vec![false; simplified.len()];
+                for i in 0..simplified.len() {
+                    if drop_flags[i] {
+                        continue;
+                    }
+                    let LogicalOp::Term(pid_i) = simplified[i] else {
+                        continue;
+                    };
+                    let Some(&reg_i) = reg_map.get(&pid_i) else {
+                        continue;
+                    };
+                    for j in 0..simplified.len() {
+                        if i == j || drop_flags[j] {
+                            continue;
+                        }
+                        let LogicalOp::Term(pid_j) = simplified[j] else {
+                            continue;
+                        };
+                        let Some(&reg_j) = reg_map.get(&pid_j) else {
+                            continue;
+                        };
+                        if is_unanchored_subsumed(arena, reg_i, reg_j, 256) == Some(true) {
+                            drop_flags[i] = true;
+                            break;
+                        }
+                    }
+                }
+                let mut kept = Vec::with_capacity(simplified.len());
+                for (item, drop_me) in simplified.drain(..).zip(drop_flags) {
+                    if !drop_me {
+                        kept.push(item);
+                    }
+                }
+                simplified = kept;
+            }
+            if simplified.len() == 1 {
+                simplified.pop().unwrap()
+            } else {
+                LogicalOp::Or(simplified)
+            }
+        }
+        LogicalOp::And(items) => {
+            let mut simplified: Vec<LogicalOp> = items
+                .into_iter()
+                .map(|x| simplify_logical_ast(x, arena, reg_map))
+                .collect();
+            if simplified.len() <= 16 {
+                let mut drop_flags = vec![false; simplified.len()];
+                for j in 0..simplified.len() {
+                    if drop_flags[j] {
+                        continue;
+                    }
+                    let LogicalOp::Term(pid_j) = simplified[j] else {
+                        continue;
+                    };
+                    let Some(&reg_j) = reg_map.get(&pid_j) else {
+                        continue;
+                    };
+                    for i in 0..simplified.len() {
+                        if i == j || drop_flags[i] {
+                            continue;
+                        }
+                        let LogicalOp::Term(pid_i) = simplified[i] else {
+                            continue;
+                        };
+                        let Some(&reg_i) = reg_map.get(&pid_i) else {
+                            continue;
+                        };
+                        // If `pid_i => pid_j`, then `pid_i & pid_j == pid_i`, so `pid_j` is redundant!
+                        if is_unanchored_subsumed(arena, reg_i, reg_j, 256) == Some(true) {
+                            drop_flags[j] = true;
+                            break;
+                        }
+                    }
+                }
+                let mut kept = Vec::with_capacity(simplified.len());
+                for (item, drop_me) in simplified.drain(..).zip(drop_flags) {
+                    if !drop_me {
+                        kept.push(item);
+                    }
+                }
+                simplified = kept;
+            }
+            if simplified.len() == 1 {
+                simplified.pop().unwrap()
+            } else {
+                LogicalOp::And(simplified)
+            }
+        }
+    }
+}
+
+fn map_eba_error(id: PatternId, err: EbaError) -> CompileError {
+    match err {
+        EbaError::Syntax(message) => CompileError::Syntax { id, message },
+        EbaError::ArenaBudgetExceeded { .. } | EbaError::StateLimitExceeded { .. } => {
+            CompileError::ResourceLimit {
+                id,
+                reason: "extended boolean / lookaround DFA exceeded state budget",
+            }
+        }
+        EbaError::UnsupportedLookaround(reason) => CompileError::Unsupported { id, reason },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_eba_pattern_to_raws(
+    pat: &Pattern<'_>,
+    expr_str: &str,
+    enable_bool_ops: bool,
+    mode: ModeTag,
+    needs_som_tracking: bool,
+    has_fuzzy: bool,
+    rm: &mut ReportManager,
+    bos_reports: &mut Vec<ReportId>,
+    empty_eod_reports: &mut Vec<ReportId>,
+    eba_anchored_raws: &mut Vec<(crate::nfa::mcclellan::RawDfa, u32)>,
+    eba_outfix_raws: &mut Vec<(crate::nfa::mcclellan::RawDfa, u32)>,
+) -> Result<(), CompileError> {
+    if needs_som_tracking || has_fuzzy {
+        return Err(CompileError::Unsupported {
+            id: pat.id,
+            reason: "SOM_LEFTMOST, min_length, or approximate matching is not supported with extended boolean / lookaround patterns",
+        });
+    }
+    let mut arena = RegArena::new();
+    let root_reg = if enable_bool_ops {
+        parse_extended_regex(&mut arena, expr_str, pat.flags)
+    } else {
+        parse_pcre_lookaround_regex(&mut arena, expr_str, pat.flags)
+    }
+    .map_err(|e| map_eba_error(pat.id, e))?;
+
+    let base_rep = rm.register_external(pat.id, pat.flags, pat.ext, SomMode::None);
+    let minus_one_rep = rm.register_adjusted(base_rep, -1);
+    let single_match = pat.flags.contains(PatternFlags::SINGLEMATCH);
+    let no_ext = pat.ext.is_none_or(|e| e.is_empty());
+    let is_boolean_block =
+        mode == ModeTag::Block && (single_match || pat.flags.contains(PatternFlags::QUIET)) && no_ext;
+
+    let mut compiled_dfas: Vec<(crate::nfa::mcclellan::RawDfa, bool)> = Vec::new();
+
+    if is_boolean_block {
+        let target_reg = lower_block_boolean_lookaround(&mut arena, root_reg).unwrap_or(root_reg);
+        let raw = compile_eba_raw_dfa_with_reports(
+            &mut arena,
+            target_reg,
+            base_rep,
+            minus_one_rep,
+            single_match,
+            4096,
+        )
+        .map_err(|e| map_eba_error(pat.id, e))?;
+        let pure_base = raw
+            .accepts
+            .iter()
+            .chain(raw.eods.iter())
+            .flatten()
+            .all(|&r| r == base_rep);
+        compiled_dfas.push((raw, pure_base));
+    } else {
+        match compile_eba_raw_dfa_with_reports(
+            &mut arena,
+            root_reg,
+            base_rep,
+            minus_one_rep,
+            single_match && no_ext,
+            4096,
+        ) {
+            Ok(raw) => {
+                let pure_base = raw
+                    .accepts
+                    .iter()
+                    .chain(raw.eods.iter())
+                    .flatten()
+                    .all(|&r| r == base_rep);
+                compiled_dfas.push((raw, pure_base));
+            }
+            Err(EbaError::UnsupportedLookaround(_)) => {
+                let Some(lnf) = extract_lnf(&mut arena, root_reg) else {
+                    return Err(CompileError::Unsupported {
+                        id: pat.id,
+                        reason: "variable-length lookaround requires Block mode with SINGLEMATCH or QUIET",
+                    });
+                };
+                let Some(la) = lnf.suffix_lookahead else {
+                    return Err(CompileError::Unsupported {
+                        id: pat.id,
+                        reason: "unsupported lookaround in streaming/multi-match mode",
+                    });
+                };
+                let k = la.reaches.len();
+                let mut prefix_seq: smallvec::SmallVec<[RegId; 4]> = smallvec::SmallVec::new();
+                if let Some(lb) = lnf.prefix_lookbehind {
+                    let mut lb_preds: smallvec::SmallVec<[RegId; 8]> = smallvec::SmallVec::new();
+                    for &r in &lb.reaches {
+                        lb_preds.push(arena.mk_pred_reach(r));
+                    }
+                    let lb_body = arena.mk_concat(&lb_preds);
+                    let lb_kind = if lb.negated {
+                        LookKind::BehindNeg
+                    } else {
+                        LookKind::BehindPos
+                    };
+                    prefix_seq.push(arena.mk_look(lb_kind, lb_body));
+                }
+                prefix_seq.push(lnf.core);
+                let pref_core = arena.mk_concat(&prefix_seq);
+
+                if !la.negated {
+                    let mut seq: smallvec::SmallVec<[RegId; 18]> = smallvec::SmallVec::new();
+                    seq.push(pref_core);
+                    for &r in &la.reaches {
+                        seq.push(arena.mk_pred_reach(r));
+                    }
+                    let full_reg = arena.mk_concat(&seq);
+                    let adj_rep = rm.register_adjusted(base_rep, -(k as i32));
+                    let adj_m1 = rm.register_adjusted(base_rep, -(k as i32) - 1);
+                    let raw = compile_eba_raw_dfa_with_reports(
+                        &mut arena,
+                        full_reg,
+                        adj_rep,
+                        adj_m1,
+                        false,
+                        4096,
+                    )
+                    .map_err(|e| map_eba_error(pat.id, e))?;
+                    compiled_dfas.push((raw, false));
+                } else {
+                    let end_anch = arena.mk_anchor(eba::AnchorKind::End);
+                    for d in 0..=k {
+                        let branch_reg = if d == 0 {
+                            arena.mk_concat2(pref_core, end_anch)
+                        } else if d < k {
+                            let any_d = arena.mk_loop(RegId::TOP, d as u32, Some(d as u32));
+                            let eod_arm = arena.mk_concat(&[pref_core, any_d, end_anch]);
+                            let mut mis_seq: smallvec::SmallVec<[RegId; 18]> =
+                                smallvec::SmallVec::new();
+                            mis_seq.push(pref_core);
+                            for &r in &la.reaches[..d - 1] {
+                                mis_seq.push(arena.mk_pred_reach(r));
+                            }
+                            mis_seq.push(arena.mk_pred_reach(!la.reaches[d - 1]));
+                            let mis_arm = arena.mk_concat(&mis_seq);
+                            arena.mk_union2(eod_arm, mis_arm)
+                        } else {
+                            let mut mis_seq: smallvec::SmallVec<[RegId; 18]> =
+                                smallvec::SmallVec::new();
+                            mis_seq.push(pref_core);
+                            for &r in &la.reaches[..k - 1] {
+                                mis_seq.push(arena.mk_pred_reach(r));
+                            }
+                            mis_seq.push(arena.mk_pred_reach(!la.reaches[k - 1]));
+                            arena.mk_concat(&mis_seq)
+                        };
+                        if branch_reg == RegId::BOT {
+                            continue;
+                        }
+                        let adj_rep = rm.register_adjusted(base_rep, -(d as i32));
+                        let adj_m1 = rm.register_adjusted(base_rep, -(d as i32) - 1);
+                        let raw = compile_eba_raw_dfa_with_reports(
+                            &mut arena,
+                            branch_reg,
+                            adj_rep,
+                            adj_m1,
+                            false,
+                            4096,
+                        )
+                        .map_err(|e| map_eba_error(pat.id, e))?;
+                        compiled_dfas.push((raw, d == 0));
+                    }
+                }
+            }
+            Err(e) => return Err(map_eba_error(pat.id, e)),
+        }
+    }
+
+    for (raw, pure_base) in compiled_dfas {
+        let matches_bos = !raw.accepts[raw.anchored_start].is_empty();
+        let matches_empty_eod = !raw.eods[raw.anchored_start].is_empty();
+        if (matches_bos || matches_empty_eod) && !pat.flags.contains(PatternFlags::ALLOWEMPTY) {
+            return Err(CompileError::MatchesEmpty { id: pat.id });
+        }
+        bos_reports.extend_from_slice(&raw.accepts[raw.anchored_start]);
+        empty_eod_reports.extend_from_slice(&raw.eods[raw.anchored_start]);
+        if raw.anchored_start == 0 && raw.unanchored_start == 0 {
+            continue;
+        }
+        let single_rep_plus1 = if pure_base && single_match && no_ext {
+            base_rep.0 + 1
+        } else {
+            0
+        };
+        if raw.unanchored_start == 0 {
+            eba_anchored_raws.push((raw, single_rep_plus1));
+        } else {
+            eba_outfix_raws.push((raw, single_rep_plus1));
+        }
+    }
+
+    Ok(())
 }
 
 fn flatten_logical_rpn(
@@ -531,6 +870,8 @@ pub fn compile_rose(
     let mut cold_lbr_counter = 0usize;
     let mut anchored_graphs: Vec<NgGraph> = Vec::new();
     let mut outfix_graphs: Vec<NgGraph> = Vec::new();
+    let mut eba_anchored_raws: Vec<(crate::nfa::mcclellan::RawDfa, u32)> = Vec::new();
+    let mut eba_outfix_raws: Vec<(crate::nfa::mcclellan::RawDfa, u32)> = Vec::new();
     let mut som_graphs: Vec<NgGraph> = Vec::new();
     let mut logical_specs: Vec<(Pattern<'_>, LogicalOp)> = Vec::new();
 
@@ -539,23 +880,77 @@ pub fn compile_rose(
     let mut history_required = 0u32;
     let mut defined_pattern_ids: FxHashMap<PatternId, bool> = FxHashMap::default();
 
+    let has_any_logical = patterns.iter().any(|p| {
+        p.flags.contains(PatternFlags::COMBINATION) || matches!(p.expression, Expression::Logical(_))
+    });
+    let mut live_logical_refs: rustc_hash::FxHashSet<PatternId> = rustc_hash::FxHashSet::default();
+    if has_any_logical {
+        let mut pre_arena = RegArena::new();
+        let mut pre_regs: FxHashMap<PatternId, RegId> = FxHashMap::default();
+        if patterns.len() <= 64 {
+            for p in patterns {
+                if p.flags.contains(PatternFlags::COMBINATION)
+                    || matches!(p.expression, Expression::Logical(_))
+                {
+                    continue;
+                }
+                let reg_opt = match p.expression {
+                    Expression::Regex(s) if p.flags.contains(PatternFlags::EXTENDED_BOOL) => {
+                        parse_extended_regex(&mut pre_arena, s, p.flags).ok()
+                    }
+                    Expression::Regex(s) => parse_regex_pattern(p.id, s, p.flags)
+                        .ok()
+                        .and_then(|pr| lower_hir(&mut pre_arena, &pr.hir).ok())
+                        .or_else(|| parse_pcre_lookaround_regex(&mut pre_arena, s, p.flags).ok()),
+                    Expression::Literal(b) => {
+                        let esc = crate::api::escape_bytes_to_regex(b);
+                        parse_pcre_lookaround_regex(&mut pre_arena, &esc, p.flags).ok()
+                    }
+                    Expression::Logical(_) => None,
+                };
+                if let Some(r) = reg_opt {
+                    pre_regs.insert(p.id, r);
+                }
+            }
+        }
+        for p in patterns {
+            let l_str = if p.flags.contains(PatternFlags::COMBINATION) {
+                match p.expression {
+                    Expression::Logical(s) | Expression::Regex(s) => Some(s),
+                    Expression::Literal(_) => {
+                        return Err(CompileError::Unsupported {
+                            id: p.id,
+                            reason: "COMBINATION flag requires logical expression string",
+                        });
+                    }
+                }
+            } else if let Expression::Logical(s) = p.expression {
+                Some(s)
+            } else {
+                None
+            };
+            if let Some(expr_str) = l_str {
+                let raw_ast =
+                    parse_logical_combination(expr_str).map_err(|e| CompileError::Syntax {
+                        id: p.id,
+                        message: e.to_string(),
+                    })?;
+                let ast = if pre_regs.is_empty() {
+                    raw_ast
+                } else {
+                    simplify_logical_ast(raw_ast, &mut pre_arena, &pre_regs)
+                };
+                collect_logical_refs(&ast, &mut live_logical_refs);
+                logical_specs.push((*p, ast));
+            }
+        }
+    }
+
     for pat in patterns {
         defined_pattern_ids.insert(pat.id, true);
-        if pat.flags.contains(PatternFlags::COMBINATION) {
-            let expr_str = match pat.expression {
-                Expression::Logical(s) | Expression::Regex(s) => s,
-                Expression::Literal(_) => {
-                    return Err(CompileError::Unsupported {
-                        id: pat.id,
-                        reason: "COMBINATION flag requires logical expression string",
-                    });
-                }
-            };
-            let ast = parse_logical_combination(expr_str).map_err(|e| CompileError::Syntax {
-                id: pat.id,
-                message: e.to_string(),
-            })?;
-            logical_specs.push((*pat, ast));
+        if pat.flags.contains(PatternFlags::COMBINATION)
+            || matches!(pat.expression, Expression::Logical(_))
+        {
             continue;
         }
 
@@ -620,22 +1015,76 @@ pub fn compile_rose(
                 owned_escaped = crate::api::escape_bytes_to_regex(b);
                 &owned_escaped
             }
-            Expression::Logical(s) => {
-                let ast = parse_logical_combination(s).map_err(|e| CompileError::Syntax {
+            Expression::Logical(_) => unreachable!("handled in logical pre-pass"),
+        };
+
+        if pat.flags.contains(PatternFlags::EXTENDED_BOOL) {
+            if pat.flags.contains(PatternFlags::QUIET) && !live_logical_refs.contains(&pat.id) {
+                let mut check_arena = RegArena::new();
+                parse_extended_regex(&mut check_arena, expr_str, pat.flags)
+                    .map_err(|e| map_eba_error(pat.id, e))?;
+                continue;
+            }
+            compile_eba_pattern_to_raws(
+                pat,
+                expr_str,
+                true,
+                mode,
+                needs_som_tracking,
+                fuzzy_dist.is_some(),
+                rm,
+                &mut bos_reports,
+                &mut empty_eod_reports,
+                &mut eba_anchored_raws,
+                &mut eba_outfix_raws,
+            )?;
+            continue;
+        }
+
+        let parsed = match parse_regex_pattern(pat.id, expr_str, pat.flags) {
+            Ok(p) => p,
+            Err(e) => {
+                if !pat.flags.contains(PatternFlags::PREFILTER)
+                    && (expr_str.contains("(?=")
+                        || expr_str.contains("(?!")
+                        || expr_str.contains("(?<=")
+                        || expr_str.contains("(?<!"))
+                {
+                    if pat.flags.contains(PatternFlags::QUIET)
+                        && !live_logical_refs.contains(&pat.id)
+                    {
+                        let mut check_arena = RegArena::new();
+                        parse_pcre_lookaround_regex(&mut check_arena, expr_str, pat.flags)
+                            .map_err(|er| map_eba_error(pat.id, er))?;
+                        continue;
+                    }
+                    compile_eba_pattern_to_raws(
+                        pat,
+                        expr_str,
+                        false,
+                        mode,
+                        needs_som_tracking,
+                        fuzzy_dist.is_some(),
+                        rm,
+                        &mut bos_reports,
+                        &mut empty_eod_reports,
+                        &mut eba_anchored_raws,
+                        &mut eba_outfix_raws,
+                    )?;
+                    continue;
+                }
+                return Err(CompileError::Syntax {
                     id: pat.id,
                     message: e.to_string(),
-                })?;
-                logical_specs.push((*pat, ast));
-                continue;
+                });
             }
         };
 
-        let parsed = parse_regex_pattern(pat.id, expr_str, pat.flags).map_err(|e| {
-            CompileError::Syntax {
-                id: pat.id,
-                message: e.to_string(),
-            }
-        })?;
+        if pat.flags.contains(PatternFlags::QUIET) && !live_logical_refs.contains(&pat.id) {
+            let mut check_rm = ReportManager::new();
+            let _ = build_pattern_graph(&parsed, pat.ext, &mut check_rm)?;
+            continue;
+        }
 
         let mut residual_parsed_opt: Option<ParsedRegex> = None;
 
@@ -1042,9 +1491,9 @@ pub fn compile_rose(
                 }
 
                 if builder.automaton_backend() != crate::common::AutomatonBackend::Legacy
-                    && let Some(top_branches) = flatten_top_alternation(&norm_parsed.hir, 192)
+                    && let Some(top_branches) = flatten_top_alternation(&norm_parsed.hir, 1024)
                 {
-                    let mut decomposable = Vec::new();
+                    let mut any_emitted = false;
                     let mut residual = Vec::new();
                     for br_hir in top_branches {
                         let mut br_parsed = ParsedRegex {
@@ -1055,17 +1504,52 @@ pub fn compile_rose(
                         };
                         br_parsed.extracted.literals_caseless =
                             norm_parsed.extracted.literals_caseless;
-                        if can_decompose_single(&br_parsed, pat.ext, mode) {
-                            decomposable.push(br_parsed);
+                        if try_emit_one(&br_parsed, rm) {
+                            any_emitted = true;
                         } else {
                             residual.push(br_hir);
                         }
                     }
-                    if !decomposable.is_empty() {
-                        for br_parsed in &decomposable {
-                            let ok = try_emit_one(br_parsed, rm);
-                            debug_assert!(ok);
+                    if residual.len() >= 2 && residual.len() <= 16 {
+                        let mut sub_arena = RegArena::new();
+                        let lowered: Vec<Option<RegId>> = residual
+                            .iter()
+                            .map(|h| lower_hir(&mut sub_arena, h).ok())
+                            .collect();
+                        let mut drop_res = vec![false; residual.len()];
+                        for i in 0..residual.len() {
+                            if drop_res[i] {
+                                continue;
+                            }
+                            let Some(ri) = lowered[i] else {
+                                continue;
+                            };
+                            for j in 0..residual.len() {
+                                if i == j || drop_res[j] {
+                                    continue;
+                                }
+                                let Some(rj) = lowered[j] else {
+                                    continue;
+                                };
+                                if is_end_offset_subsumed(&mut sub_arena, ri, rj, 256) == Some(true)
+                                {
+                                    drop_res[i] = true;
+                                    any_emitted = true;
+                                    break;
+                                }
+                            }
                         }
+                        if drop_res.iter().any(|&d| d) {
+                            let mut kept = Vec::with_capacity(residual.len());
+                            for (h, d) in residual.into_iter().zip(drop_res) {
+                                if !d {
+                                    kept.push(h);
+                                }
+                            }
+                            residual = kept;
+                        }
+                    }
+                    if any_emitted {
                         if residual.is_empty() {
                             continue;
                         }
@@ -1394,8 +1878,12 @@ pub fn compile_rose(
     let groups_state_off = 0u32;
     let mut stream_cursor = 8u32;
 
-    let (anchored_headers, anch_scratch) = pack_anchored_dfas(builder, &anchored_graphs);
+    let (mut anchored_headers, anch_scratch) = pack_anchored_dfas(builder, &anchored_graphs);
     max_auto_scratch = max_auto_scratch.max(anch_scratch);
+    for (raw, single_rep_plus1) in eba_anchored_raws {
+        let off = crate::nfa::compile_automaton_from_raw(builder, raw, false, single_rep_plus1);
+        anchored_headers.push(*builder.peek_pod(off));
+    }
 
     let anch_mmbit_off = stream_cursor;
     let anch_mmbit_bytes = MmBitLayout::new(anchored_headers.len() as u32).byte_len() as u32;
@@ -1499,8 +1987,12 @@ pub fn compile_rose(
         });
     }
 
-    let (outfix_headers, out_scratch) = pack_outfix_dfas(builder, &outfix_graphs);
+    let (mut outfix_headers, out_scratch) = pack_outfix_dfas(builder, &outfix_graphs);
     max_auto_scratch = max_auto_scratch.max(out_scratch);
+    for (raw, single_rep_plus1) in eba_outfix_raws {
+        let off = crate::nfa::compile_automaton_from_raw(builder, raw, true, single_rep_plus1);
+        outfix_headers.push(*builder.peek_pod(off));
+    }
 
     let outfix_state_off = stream_cursor;
     for oh in &outfix_headers {

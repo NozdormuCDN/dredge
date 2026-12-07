@@ -22,6 +22,12 @@ pub fn apply_fuzzy_graph(
     if distance == 0 {
         return Ok(base.clone());
     }
+    if !base.chains.is_empty() {
+        return Err(CompileError::ResourceLimit {
+            id,
+            reason: "bounded repeat exceeds maximum unroll limit",
+        });
+    }
     if distance > 16 {
         return Err(CompileError::ResourceLimit {
             id,

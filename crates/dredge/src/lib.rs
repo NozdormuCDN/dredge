@@ -18,4 +18,5 @@ pub use common::{
     Pattern, PatternFlags, PatternId, Platform, ScanError, SimdLevel, SomHorizon, SomMode,
     host_platform,
 };
+pub use dredge_syntax::fuse_chain_ere;
 pub use som::SOM_PAST_HORIZON;

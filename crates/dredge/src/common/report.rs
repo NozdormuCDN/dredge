@@ -103,7 +103,7 @@ impl Report {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ReportManager {
     reports: IndexSet<Report>,
     ekey_map: IndexSet<PatternId>,
