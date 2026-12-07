@@ -27,8 +27,8 @@ use bytemuck::{Pod, Zeroable};
 use decompose::{
     SuffixExtracted, expand_small_hir_alternations, flatten_top_alternation,
     normalize_hir_for_rose, pack_anchored_dfas, pack_outfix_dfas, score_lit_set,
-    try_extract_anchored_char_run, try_extract_leftfix_trigger, try_extract_lit_suffix,
-    try_extract_lookaround_lit,
+    try_extract_anchored_char_run, try_extract_leftfix_trigger, try_extract_leftfix_trigger_ex,
+    try_extract_lit_suffix, try_extract_lookaround_lit, try_extract_lookaround_lit_ex,
 };
 pub(crate) use decompose::is_pure_unanchored_exact_literals;
 use indexmap::IndexMap;
@@ -1312,7 +1312,10 @@ pub fn compile_rose(
                     }
                 }
 
-                if let Some(la) = try_extract_lookaround_lit(sub_parsed, pat.ext, mode, rm_ref) {
+                let allow_short_anchor = mode == ModeTag::Block && patterns.len() <= 4;
+                if let Some(la) =
+                    try_extract_lookaround_lit_ex(sub_parsed, pat.ext, mode, allow_short_anchor, rm_ref)
+                {
                     let canon_lits = canonicalize_lits(&la.trigger_lits, la.caseless);
                     if let Some(contig) = la.contiguous {
                         let (aux_suf, ext_rep) = if let Some(suf) = la.suffix {
@@ -1418,8 +1421,13 @@ pub fn compile_rose(
                     return true;
                 }
 
-                if let Some(lf_ext) = try_extract_leftfix_trigger(sub_parsed, pat.ext, mode, rm_ref)
-                {
+                if let Some(lf_ext) = try_extract_leftfix_trigger_ex(
+                    sub_parsed,
+                    pat.ext,
+                    mode,
+                    allow_short_anchor,
+                    rm_ref,
+                ) {
                     let lf_idx = if let Some(&existing) = leftfix_key_map.get(&lf_ext.leftfix_key) {
                         existing
                     } else {

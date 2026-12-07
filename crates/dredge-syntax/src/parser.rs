@@ -260,6 +260,10 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                             i += 2;
                         }
                     }
+                    b'p' | b'P' if !utf8_mode && expr[i..].starts_with("\\p{Sm}") => {
+                        out.push_str("\\x2b\\x3c\\x3d\\x3e\\x7c\\x7e");
+                        i += 6;
+                    }
                     b'a' | b'd' | b'D' | b'f' | b'n' | b'p' | b'P' | b'r' | b's' | b'S'
                     | b't' | b'u' | b'U' | b'w' | b'W' => {
                         out.push('\\');
@@ -286,6 +290,14 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
             }
 
             match next {
+                b'p' if !utf8_mode && expr[i..].starts_with("\\p{Sm}") => {
+                    out.push_str("[\\x2b\\x3c\\x3d\\x3e\\x7c\\x7e]");
+                    i += 6;
+                }
+                b'P' if !utf8_mode && expr[i..].starts_with("\\P{Sm}") => {
+                    out.push_str("[^\\x2b\\x3c\\x3d\\x3e\\x7c\\x7e]");
+                    i += 6;
+                }
                 b'Z' => {
                     out.push_str("(?Rm:$)");
                     i += 2;

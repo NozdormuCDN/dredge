@@ -19,11 +19,94 @@ pub fn vermicelli_find_byte(
     if level == SimdLevel::Scalar {
         return haystack.iter().position(|&b| b == lo || b == hi);
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if matches!(level, SimdLevel::Avx512Bw | SimdLevel::Avx512Vbmi) && haystack.len() >= 64 {
+            return unsafe { find_byte_avx512(haystack, needle, caseless) };
+        }
+    }
     if lo == hi {
         memchr::memchr(lo, haystack)
     } else {
         memchr::memchr2(lo, hi, haystack)
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn find_byte_avx512(haystack: &[u8], needle: u8, caseless: bool) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let (t, m) = prep_case(needle, caseless);
+    let v_t = _mm512_set1_epi8(t as i8);
+    let ptr = haystack.as_ptr();
+    let len = haystack.len();
+    let mut i = 0usize;
+
+    if m == 0xFF {
+        while i + 128 <= len {
+            let c0 = unsafe { _mm512_loadu_si512(ptr.add(i) as *const __m512i) };
+            let c1 = unsafe { _mm512_loadu_si512(ptr.add(i + 64) as *const __m512i) };
+            let m0 = _mm512_cmpeq_epi8_mask(c0, v_t);
+            let m1 = _mm512_cmpeq_epi8_mask(c1, v_t);
+            if (m0 | m1) != 0 {
+                return if m0 != 0 {
+                    Some(i + m0.trailing_zeros() as usize)
+                } else {
+                    Some(i + 64 + m1.trailing_zeros() as usize)
+                };
+            }
+            i += 128;
+        }
+        while i + 64 <= len {
+            let c0 = unsafe { _mm512_loadu_si512(ptr.add(i) as *const __m512i) };
+            let m0 = _mm512_cmpeq_epi8_mask(c0, v_t);
+            if m0 != 0 {
+                return Some(i + m0.trailing_zeros() as usize);
+            }
+            i += 64;
+        }
+        if i < len {
+            let tail = len - 64;
+            let c0 = unsafe { _mm512_loadu_si512(ptr.add(tail) as *const __m512i) };
+            let m0 = _mm512_cmpeq_epi8_mask(c0, v_t);
+            if m0 != 0 {
+                return Some(tail + m0.trailing_zeros() as usize);
+            }
+        }
+    } else {
+        let v_m = _mm512_set1_epi8(m as i8);
+        while i + 128 <= len {
+            let c0 = unsafe { _mm512_loadu_si512(ptr.add(i) as *const __m512i) };
+            let c1 = unsafe { _mm512_loadu_si512(ptr.add(i + 64) as *const __m512i) };
+            let m0 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(c0, v_m), v_t);
+            let m1 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(c1, v_m), v_t);
+            if (m0 | m1) != 0 {
+                return if m0 != 0 {
+                    Some(i + m0.trailing_zeros() as usize)
+                } else {
+                    Some(i + 64 + m1.trailing_zeros() as usize)
+                };
+            }
+            i += 128;
+        }
+        while i + 64 <= len {
+            let c0 = unsafe { _mm512_loadu_si512(ptr.add(i) as *const __m512i) };
+            let m0 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(c0, v_m), v_t);
+            if m0 != 0 {
+                return Some(i + m0.trailing_zeros() as usize);
+            }
+            i += 64;
+        }
+        if i < len {
+            let tail = len - 64;
+            let c0 = unsafe { _mm512_loadu_si512(ptr.add(tail) as *const __m512i) };
+            let m0 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(c0, v_m), v_t);
+            if m0 != 0 {
+                return Some(tail + m0.trailing_zeros() as usize);
+            }
+        }
+    }
+    None
 }
 
 pub fn vermicelli_rfind_byte(

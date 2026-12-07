@@ -392,7 +392,7 @@ fn compile_fdr_trigram(
     } else {
         2usize
     };
-    let domain_bits = 13u32;
+    let domain_bits = if unique_count >= 3500 { 14u32 } else { 13u32 };
     let domain_mask = (1u32 << domain_bits) - 1;
     let table_len = 1usize << domain_bits;
 

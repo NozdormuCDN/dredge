@@ -518,12 +518,36 @@ pub fn try_extract_lookaround_lit(
     mode: ModeTag,
     rm: &mut ReportManager,
 ) -> Option<LookaroundLitExtracted> {
+    try_extract_lookaround_lit_ex(parsed, ext, mode, false, rm)
+}
+
+pub fn try_extract_lookaround_lit_ex(
+    parsed: &ParsedRegex,
+    ext: Option<ExprExt>,
+    mode: ModeTag,
+    allow_short_anchor: bool,
+    rm: &mut ReportManager,
+) -> Option<LookaroundLitExtracted> {
     let flags = parsed.effective_flags;
     if flags.contains(PatternFlags::UTF8) || flags.contains(PatternFlags::UCP) {
         return None;
     }
     let mut subs = Vec::new();
     flatten_top_concat(&parsed.hir, &mut subs);
+    if subs.len() >= 3
+        && matches!(subs[0].kind(), HirKind::Look(Look::WordAscii))
+        && !flags.contains(PatternFlags::SOM_LEFTMOST)
+        && ext.is_none_or(|e| e.min_length.unwrap_or(0) == 0)
+        && let HirKind::Repetition(rep) = subs[1].kind()
+        && rep.min >= 1
+        && rep.max.is_none()
+        && !has_any_look(&rep.sub)
+        && extract_single_byte_reach(&rep.sub) == Some(ascii_word_reach())
+    {
+        // `\b\w+...` is end-offset equivalent to `\w+...` because the maximal
+        // preceding `\w` run always starts at BOS or after a non-`\w` byte.
+        subs.remove(0);
+    }
     if subs.len() < 2 {
         return None;
     }
@@ -531,7 +555,7 @@ pub fn try_extract_lookaround_lit(
     let (lits, mut end_idx) = coalesce_lit_prefix_with_limit(&subs, 1, caseless_mode, 1024)?;
     let min_l = lits.iter().map(|b| b.len()).min().unwrap_or(0);
     let max_l = lits.iter().map(|b| b.len()).max().unwrap_or(0);
-    if min_l < 3 {
+    if min_l < 3 && !(allow_short_anchor && lits.len() == 1 && min_l == 2) {
         return None;
     }
 
@@ -923,6 +947,16 @@ pub fn try_extract_leftfix_trigger(
     mode: ModeTag,
     rm: &mut ReportManager,
 ) -> Option<LeftfixExtracted> {
+    try_extract_leftfix_trigger_ex(parsed, ext, mode, false, rm)
+}
+
+pub fn try_extract_leftfix_trigger_ex(
+    parsed: &ParsedRegex,
+    ext: Option<ExprExt>,
+    mode: ModeTag,
+    allow_short_rare_anchor: bool,
+    rm: &mut ReportManager,
+) -> Option<LeftfixExtracted> {
     let flags = parsed.effective_flags;
     if flags.contains(PatternFlags::UTF8) || flags.contains(PatternFlags::UCP) {
         return None;
@@ -953,7 +987,15 @@ pub fn try_extract_leftfix_trigger(
             continue;
         };
         let min_l = lits.iter().map(|b| b.len()).min().unwrap_or(0);
-        if min_l < 3 {
+        let is_short_rare = allow_short_rare_anchor
+            && mode == ModeTag::Block
+            && lits.len() == 1
+            && (min_l == 2
+                || (min_l == 1
+                    && !caseless_mode
+                    && a_end == subs.len()
+                    && dredge_simd::byte_rank(lits[0][0], false) <= 155));
+        if min_l < 3 && !is_short_rare {
             continue;
         }
         let wide_tail =
@@ -965,6 +1007,9 @@ pub fn try_extract_leftfix_trigger(
             continue;
         }
         let bounded = hir_bounded_max_bytes(&prefix_hir);
+        if is_short_rare && bounded.is_none() {
+            continue;
+        }
 
         let max_win: u32 = match (mode, bounded) {
             (_, Some((b, m))) if b + m == 0 => continue,

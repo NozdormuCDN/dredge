@@ -912,6 +912,23 @@ impl Compiler {
             return self.compile_rose_pipeline(patterns, mode, horizon);
         }
 
+        if mode == ModeTag::Block
+            && let Ok(rose_slab) = self.compile_rose_pipeline(patterns, mode, horizon)
+        {
+            let hdr = rose_slab.header().unwrap();
+            let root = rose_slab
+                .get_pod(Offset::<EngineRootHeader>::from_raw(hdr.root_offset))
+                .unwrap();
+            if root.engine_kind == ROOT_KIND_ROSE {
+                let rose = rose_slab
+                    .get_pod(Offset::<RoseHeader>::from_raw(root.engine_offset))
+                    .unwrap();
+                if !rose.floating_hwlm.is_null() && rose.outfixes.is_empty() {
+                    return Ok(rose_slab);
+                }
+            }
+        }
+
         match self.compile_automata_pipeline(patterns, mode, horizon) {
             Ok(slab) => Ok(slab),
             Err(

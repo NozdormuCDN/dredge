@@ -193,15 +193,71 @@ impl PackedPairMask {
     unsafe fn find_avx512(&self, haystack: &[u8], max_start: usize) -> Option<usize> {
         use core::arch::x86_64::*;
         let v_t1 = _mm512_set1_epi8(self.target1 as i8);
-        let v_m1 = _mm512_set1_epi8(self.mask1 as i8);
         let v_t2 = _mm512_set1_epi8(self.target2 as i8);
-        let v_m2 = _mm512_set1_epi8(self.mask2 as i8);
         let ptr = haystack.as_ptr();
         let o1 = self.offset1 as usize;
         let o2 = self.offset2 as usize;
         let count = max_start + 1;
         let mut i = 0usize;
 
+        if self.mask1 == 0xFF && self.mask2 == 0xFF {
+            while i + 128 <= count {
+                let c1a = unsafe { _mm512_loadu_si512(ptr.add(i + o1) as *const __m512i) };
+                let c2a = unsafe { _mm512_loadu_si512(ptr.add(i + o2) as *const __m512i) };
+                let b0 = _mm512_cmpeq_epi8_mask(c1a, v_t1) & _mm512_cmpeq_epi8_mask(c2a, v_t2);
+                let c1b = unsafe { _mm512_loadu_si512(ptr.add(i + 64 + o1) as *const __m512i) };
+                let c2b = unsafe { _mm512_loadu_si512(ptr.add(i + 64 + o2) as *const __m512i) };
+                let b1 = _mm512_cmpeq_epi8_mask(c1b, v_t1) & _mm512_cmpeq_epi8_mask(c2b, v_t2);
+                if (b0 | b1) != 0 {
+                    return if b0 != 0 {
+                        Some(i + b0.trailing_zeros() as usize)
+                    } else {
+                        Some(i + 64 + b1.trailing_zeros() as usize)
+                    };
+                }
+                i += 128;
+            }
+            while i + 64 <= count {
+                let c1 = unsafe { _mm512_loadu_si512(ptr.add(i + o1) as *const __m512i) };
+                let c2 = unsafe { _mm512_loadu_si512(ptr.add(i + o2) as *const __m512i) };
+                let bits = _mm512_cmpeq_epi8_mask(c1, v_t1) & _mm512_cmpeq_epi8_mask(c2, v_t2);
+                if bits != 0 {
+                    return Some(i + bits.trailing_zeros() as usize);
+                }
+                i += 64;
+            }
+            if i < count {
+                let tail = count - 64;
+                let c1 = unsafe { _mm512_loadu_si512(ptr.add(tail + o1) as *const __m512i) };
+                let c2 = unsafe { _mm512_loadu_si512(ptr.add(tail + o2) as *const __m512i) };
+                let bits = _mm512_cmpeq_epi8_mask(c1, v_t1) & _mm512_cmpeq_epi8_mask(c2, v_t2);
+                if bits != 0 {
+                    return Some(tail + bits.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+
+        let v_m1 = _mm512_set1_epi8(self.mask1 as i8);
+        let v_m2 = _mm512_set1_epi8(self.mask2 as i8);
+        while i + 128 <= count {
+            let c1a = unsafe { _mm512_loadu_si512(ptr.add(i + o1) as *const __m512i) };
+            let c2a = unsafe { _mm512_loadu_si512(ptr.add(i + o2) as *const __m512i) };
+            let b0 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(c1a, v_m1), v_t1)
+                & _mm512_cmpeq_epi8_mask(_mm512_and_si512(c2a, v_m2), v_t2);
+            let c1b = unsafe { _mm512_loadu_si512(ptr.add(i + 64 + o1) as *const __m512i) };
+            let c2b = unsafe { _mm512_loadu_si512(ptr.add(i + 64 + o2) as *const __m512i) };
+            let b1 = _mm512_cmpeq_epi8_mask(_mm512_and_si512(c1b, v_m1), v_t1)
+                & _mm512_cmpeq_epi8_mask(_mm512_and_si512(c2b, v_m2), v_t2);
+            if (b0 | b1) != 0 {
+                return if b0 != 0 {
+                    Some(i + b0.trailing_zeros() as usize)
+                } else {
+                    Some(i + 64 + b1.trailing_zeros() as usize)
+                };
+            }
+            i += 128;
+        }
         while i + 64 <= count {
             let c1 = unsafe { _mm512_loadu_si512(ptr.add(i + o1) as *const __m512i) };
             let c2 = unsafe { _mm512_loadu_si512(ptr.add(i + o2) as *const __m512i) };

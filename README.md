@@ -15,7 +15,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Pure Rust](https://img.shields.io/badge/FFI-Zero_C_Dependencies-brightgreen)]()
 [![SIMD](https://img.shields.io/badge/SIMD-SSE4.2_%7C_AVX2_%7C_AVX--512VBMI_%7C_NEON-blue)]()
-[![License](https://img.shields.io/badge/License-BSD--3--Clause-lightgrey)](#license)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 **[English](#english)** · **[简体中文](#简体中文)** · **[Architecture Index](docs/architecture-261206.md)**
 
@@ -33,7 +33,7 @@
 
 - **100% Pure Rust, Zero C FFI** — No `libc`, no `*-sys` bindings, no C++ toolchain required. Cross-compiles cleanly with standard `cargo`.
 - **Multi-ISA Runtime SIMD Dispatch** — Automatic runtime CPU feature detection (`Scalar`, `x86_64` `SSE4.2` / `AVX2` / `AVX-512BW` / `AVX-512VBMI`, `aarch64` `NEON`) powering `Vermicelli`, `Shufti`, `Truffle`, `PackedPair`, `Flood`, `Teddy`, `FDR`, and `Sheng`/`Sheng64`.
-- **Hybrid Multi-Engine Architecture** — Combines Rose literal-anchored decomposition, multi-literal HWLM engines (`SEP`, `Noodle`, `TeddySlim` / `TeddyFat` / `TeddyFat512`, `FDR`), and specialized finite automata (`Sheng`, `Sheng64`, `McClellan`, `LimEx` + `LazyDfaCache`, `LBR` / `Castle`).
+- **Hybrid Multi-Engine Architecture** — Combines Rose literal-anchored decomposition, multi-literal HWLM engines (`SEP`, `Noodle`, `TeddySlim` / `TeddyFat` / `TeddyFat512`, `Harry`, `FDR` 2B/3B-Trigram, $\tau=8$ `Sync` + `PtrHash` / `MorphisHash-Flat`), specialized finite automata (`Hyperflex` LU-MFPT 16/64/128, `CsA` synchronized counting-set automata, `Sheng`/`Sheng64`, `McClellan`, `LimEx` + zero-allocation `FunnelTable` `LazyDfaCache`, `LBR` / `Castle`), and an `ERE#`/`EREQ` symbolic-derivative frontend (`Pattern::ere`, `fuse_chain_ere`, lookaround `LNF` lowering, and subsumption pruning).
 - **Complete Matching Semantics** — Supports **Block**, **Streaming** (with RLE stream state compression/decompression), and **Vectored** modes; leftmost **SOM** tracking (`Small` / `Medium` / `Large` horizons); **Levenshtein & Hamming** approximate matching; **Boolean Logical Combinations** (`&`, `|`, `!`); and **Chimera** PCRE capture groups, backreferences, and lookarounds.
 - **Zero-Copy Aligned Databases** — Compiles into 64-byte aligned, CRC32-verified binary slabs (`Database::to_bytes` / `Database::from_bytes`) with lock-free per-thread `Scratch` spaces for linear multi-core scaling.
 
@@ -146,15 +146,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Benchmarks (vs Vectorscan 5.4.14)
+
+Measured back-to-back on **Intel Xeon Gold 6330 @ 2.00GHz** (`icelake-server`, `AVX-512VBMI`, `-C target-cpu=icelake-server`). All reported cases verified **100% exact match-count parity** against Vectorscan 5.4.14.
+
+#### 1. Single-Pattern Suite ([`HFTrader/regex-performance`](https://github.com/HFTrader/regex-performance), 16 MB `3200.txt`)
+
+- **Overall (18/18 patterns, `Block` `DOTALL | MULTILINE`, median of 10 runs after 3 warmups)**: **Dredge `58.76 ms` vs Vectorscan `107.34 ms` (`1.83x` faster overall)**, 18/18 exact match parity.
+
+| # | Pattern | Dredge (ms) | Vectorscan (ms) | Speedup (VS/DR) | Dredge (MiB/s) | Matches |
+|---:|:---|---:|---:|---:|---:|---:|
+| 1 | `Twain` | 0.78 | 0.56 | 0.72x | 19,600.2 | 811 |
+| 2 | `(?i)Twain` | 1.11 | 0.67 | 0.61x | 13,797.9 | 965 |
+| 3 | `[a-z]shing` | **3.02** | 3.75 | **1.24x** | 5,054.0 | 1,540 |
+| 4 | `Huck[a-zA-Z]+\|Saw[a-zA-Z]+` | 1.55 | 1.16 | 0.75x | 9,878.3 | 977 |
+| 5 | `\b\w+nn\b` | 0.95 | 0.74 | 0.78x | 16,087.3 | 262 |
+| 6 | `[a-q][^u-z]{13}x` | **4.04** | 53.60 | **13.26x** | 3,778.9 | 4,094 |
+| 7 | `Tom\|Sawyer\|Huckleberry\|Finn` | 2.10 | 1.35 | 0.64x | 7,273.8 | 2,598 |
+| 8 | `(?i)Tom\|Sawyer\|Huckleberry\|Finn` | 2.36 | 1.52 | 0.64x | 6,470.7 | 4,152 |
+| 9 | `.{0,2}(Tom\|Sawyer\|Huckleberry\|Finn)` | 1.74 | 1.39 | 0.80x | 8,786.2 | 2,598 |
+| 10 | `.{2,4}(Tom\|Sawyer\|Huckleberry\|Finn)` | 2.25 | 1.36 | 0.61x | 6,802.8 | 2,598 |
+| 11 | `Tom.{10,25}river\|river.{10,25}Tom` | 2.83 | 1.54 | 0.54x | 5,401.2 | 4 |
+| 12 | `[a-zA-Z]+ing` | **7.11** | 7.57 | **1.06x** | 2,146.9 | 78,872 |
+| 13 | `\s[a-zA-Z]{0,12}ing\s` | **10.37** | 12.37 | **1.19x** | 1,472.5 | 55,640 |
+| 14 | `([A-Za-z]awyer\|[A-Za-z]inn)\s` | **2.71** | 6.01 | **2.22x** | 5,629.6 | 209 |
+| 15 | `["'][^"']{0,30}[?!\.]["']` | **4.79** | 10.51 | **2.19x** | 3,190.7 | 8,898 |
+| 16 | `∞\|✓` | 1.61 | 1.09 | 0.68x | 9,501.5 | 2 |
+| 17 | `\p{Sm}` | 4.01 | 1.66 | 0.41x | 3,805.2 | 68 |
+| 18 | `(.*?,){13}z` | 5.44 | 0.49 | 0.09x | 2,807.3 | 0 |
+| **Total** | **18/18 patterns** | **58.76 ms** | **107.34 ms** | **1.83x** | — | **100% match** |
+
+#### 2. Multi-Pattern WAF Suite (OWASP CRS 4.25.2)
+
+| Benchmark Case | Dredge (MiB/s) | Vectorscan (MiB/s) | vs VS | Dredge DB (VS DB) | P99 | Matches |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `xss28_block_sm_mixed` (28 rules) | **145.12** | 102.79 | **1.41x** | **548 KB** (1,860 KB) | 12.50 μs | 109 |
+| `rce33_block_sm_mixed` (33 rules) | **17.94** | 10.91 | **1.64x** | **1,179 KB** (1,883 KB) | 87.95 μs | 8,533 |
+| `proto30_block_sm_mixed` (30 rules) | 199.59 | 230.05 | 0.87x | **258 KB** (627 KB) | 7.54 μs | 11,075 |
+| `sqli53_block_sm_mixed` (53 rules) | 30.83 | 42.01 | 0.73x | **1,849 KB** (3,000 KB) | 62.98 μs | 11,865 |
+| `rx266_block_sm_benign` (266 rules) | **7.11** | 6.75 | **1.05x** | **7,873 KB** (10,750 KB) | 212.61 μs | 47,800 |
+| `rx266_block_sm_attack` (266 rules) | **6.59** | 5.68 | **1.16x** | **7,873 KB** (10,750 KB) | 70.55 μs | 81,610 |
+| `rx266_block_sm_mixed` (266 rules) | **7.05** | 6.64 | **1.06x** | **7,873 KB** (10,750 KB) | 222.28 μs | 47,463 |
+| `rx266_block_all_mixed` (266 rules, all matches) | **3.79** | 3.34 | **1.13x** | **7,870 KB** (9,769 KB) | 416.10 μs | 3,960,818 |
+| `rx266_stream_sm_mixed` (266 rules, streaming) | 5.03 | 5.08 | 0.99x | **9,331 KB** (10,782 KB) | 296.77 μs | 47,463 |
+| `rx266_block_sm_mixed_8t` (266 rules, 8 threads) | **14.27** | 13.39 | **1.07x** | **7,873 KB** (10,750 KB) | 207.72 μs | 47,463 |
+| `pm5009_block_sm_benign` (5,009 literals) | 577.83 | 772.41 | 0.75x | **703 KB** (746 KB) | 2.80 μs | 6,000 |
+| `pm5009_block_sm_attack` (5,009 literals) | **351.45** | 282.66 | **1.24x** | **703 KB** (746 KB) | 1.67 μs | 1,739 |
+| `rx284_block_sm_mixed` (All 284 CRS rules) | **5.22** | Compile error (10 rules) | **284/284** | **10,467 KB** | 281.1 μs | 60,197 |
+
+`@pm` multi-literal scaling: `N=100` **`3,641.7 MiB/s` (`1.11x VS`, 16 KB)** · `N=300` `2,007.6 MiB/s` (`0.97x VS`, 39 KB) · `N=600` **`1,957.1 MiB/s` (`1.03x VS`, 71 KB)** · `N=2000` `1,371.4 MiB/s` (`0.96x VS`, 303 KB) · `N=5009` `581.3 MiB/s` (`0.75x VS`, 703 KB).
+
 ### Feature Matrix
 
 | Capability | Details |
 | :--- | :--- |
 | **Scan Modes** | `Block`, `Streaming` (with `compress` / `expand` & `reset`), `Vectored` |
-| **Literal Engines** | `SEP` (single-byte `SINGLEMATCH`), `Noodle`, `TeddySlim`, `TeddyFat`, `TeddyFat512`, `FDR` (adaptive 11–14 bit) |
-| **Automata Engines** | `Sheng` (16-state `vpshufb`), `Sheng64` (64-state `vpermb`), `McClellan` DFA, `LimEx` NFA + `LazyDfaCache`, `LBR` / `Castle` |
-| **Extended Semantics** | `SOM_LEFTMOST` (`Small` / `Medium` / `Large`), `SINGLEMATCH`, `QUIET`, `ExprExt` (`min_offset`, `max_offset`, `min_length`, `edit_distance`, `hamming_distance`) |
-| **Logical Combinations** | Arbitrary boolean expressions (`&`, `\|`, `!`, parentheses) over sub-pattern IDs |
+| **Literal Engines** | `SEP` (single-byte `SINGLEMATCH`), `Noodle`, `TeddySlim`, `TeddyFat`, `TeddyFat512`, `Harry`, `FDR` (2B / 3B-Trigram), $\tau=8$ `Sync`, `DirectU16` / `PtrHash` / `MorphisHash-Flat` |
+| **Automata Engines** | `Hyperflex` (LU-MFPT 16/64/128), `CsA` (synchronized counting-set automata), `Sheng` / `Sheng64`, `McClellan` DFA, `LimEx` NFA + `FunnelTable` zero-alloc `LazyDfaCache`, `LBR` / `Castle` |
+| **Extended Semantics** | `SOM_LEFTMOST` (`Small` / `Medium` / `Large`), `SINGLEMATCH`, `QUIET`, `EXTENDED_BOOL` (`Pattern::ere`, `fuse_chain_ere`, `&` / `~` / lookarounds), `ExprExt` (`min_offset`, `max_offset`, `min_length`, `edit_distance`, `hamming_distance`) |
+| **Logical Combinations** | Arbitrary boolean expressions (`&`, `\|`, `!`, parentheses) over sub-pattern IDs with subsumption pruning |
 | **Chimera Captures** | Full capture groups, backreferences, and lookarounds accelerated by `dredge` prefiltering |
 
 ### Building & Testing
@@ -182,7 +232,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - **100% 纯 Rust，零 C FFI** — 不依赖 `libc`、无 `*-sys` 绑定、无需 C++ 工具链，标准 `cargo` 即可跨平台编译部署。
 - **多指令集运行时 SIMD 调度** — 自动探测宿主 CPU 特性（`Scalar`、`x86_64` `SSE4.2` / `AVX2` / `AVX-512BW` / `AVX-512VBMI`、`aarch64` `NEON`），驱动 `Vermicelli`、`Shufti`、`Truffle`、`PackedPair`、`Flood`、`Teddy`、`FDR` 及 `Sheng`/`Sheng64`。
-- **混合多引擎架构** — 融合 Rose 字面量锚点分解、HWLM 多字面量引擎（`SEP`、`Noodle`、`TeddySlim` / `TeddyFat` / `TeddyFat512`、`FDR`）以及专用有限自动机（`Sheng`、`Sheng64`、`McClellan`、`LimEx` + `LazyDfaCache`、`LBR` / `Castle`）。
+- **混合多引擎架构** — 融合 Rose 字面量锚点分解、HWLM 多字面量引擎（`SEP`、`Noodle`、`TeddySlim` / `TeddyFat` / `TeddyFat512`、`Harry`、2B/3B-Trigram `FDR`、$\tau=8$ `Sync` 与 `DirectU16` / `PtrHash` / `MorphisHash-Flat`）、专用有限自动机（`Hyperflex` LU-MFPT 16/64/128、`CsA` 同步计数集自动机、`Sheng`/`Sheng64`、`McClellan`、`LimEx` + `FunnelTable` 零堆分配 `LazyDfaCache`、`LBR` / `Castle`）以及 `ERE#`/`EREQ` 符号导数前端（`Pattern::ere`、`fuse_chain_ere`、环视 `LNF` 降级与包含裁剪）。
 - **完备的匹配语义** — 支持 **Block（块）**、**Streaming（流式，支持 RLE 状态压缩/解压）** 与 **Vectored（分散缓冲）** 三种模式；支持最左 **SOM** 起始位置追踪（`Small` / `Medium` / `Large`）；支持 **Levenshtein / Hamming 模糊匹配**、**布尔逻辑组合**（`&` / `|` / `!`）以及 **Chimera** 捕获组、反向引用与环视。
 - **零拷贝对齐数据库** — 编译产物为 64 字节对齐、带 CRC32 校验的二进制内存块（`Database::to_bytes` / `Database::from_bytes`），配合每线程独立的无锁 `Scratch` 实现良好的多核线性扩展。
 
@@ -295,15 +345,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### 性能实测数据（对标 Vectorscan 5.4.14）
+
+测试环境：**Intel Xeon Gold 6330 @ 2.00GHz**（`icelake-server`，`AVX-512VBMI`，`-C target-cpu=icelake-server`），与同机实时运行的 Vectorscan 5.4.14 背靠背对比；全部用例命中数 **100% 精确一致**。
+
+#### 1. 单模式正则基准（[`HFTrader/regex-performance`](https://github.com/HFTrader/regex-performance)，16 MB `3200.txt`）
+
+- **总成绩（18/18 全通过，`Block` `DOTALL | MULTILINE`，3 轮预热 + 10 轮中位数）**：**Dredge `58.76 ms` vs Vectorscan `107.34 ms`（整体领先 `1.83x`）**。
+
+| # | 正则表达式 | Dredge (ms) | Vectorscan (ms) | 速度比 (VS/DR) | Dredge (MiB/s) | 命中数 |
+|---:|:---|---:|---:|---:|---:|---:|
+| 1 | `Twain` | 0.78 | 0.56 | 0.72x | 19,600.2 | 811 |
+| 2 | `(?i)Twain` | 1.11 | 0.67 | 0.61x | 13,797.9 | 965 |
+| 3 | `[a-z]shing` | **3.02** | 3.75 | **1.24x** | 5,054.0 | 1,540 |
+| 4 | `Huck[a-zA-Z]+\|Saw[a-zA-Z]+` | 1.55 | 1.16 | 0.75x | 9,878.3 | 977 |
+| 5 | `\b\w+nn\b` | 0.95 | 0.74 | 0.78x | 16,087.3 | 262 |
+| 6 | `[a-q][^u-z]{13}x` | **4.04** | 53.60 | **13.26x** | 3,778.9 | 4,094 |
+| 7 | `Tom\|Sawyer\|Huckleberry\|Finn` | 2.10 | 1.35 | 0.64x | 7,273.8 | 2,598 |
+| 8 | `(?i)Tom\|Sawyer\|Huckleberry\|Finn` | 2.36 | 1.52 | 0.64x | 6,470.7 | 4,152 |
+| 9 | `.{0,2}(Tom\|Sawyer\|Huckleberry\|Finn)` | 1.74 | 1.39 | 0.80x | 8,786.2 | 2,598 |
+| 10 | `.{2,4}(Tom\|Sawyer\|Huckleberry\|Finn)` | 2.25 | 1.36 | 0.61x | 6,802.8 | 2,598 |
+| 11 | `Tom.{10,25}river\|river.{10,25}Tom` | 2.83 | 1.54 | 0.54x | 5,401.2 | 4 |
+| 12 | `[a-zA-Z]+ing` | **7.11** | 7.57 | **1.06x** | 2,146.9 | 78,872 |
+| 13 | `\s[a-zA-Z]{0,12}ing\s` | **10.37** | 12.37 | **1.19x** | 1,472.5 | 55,640 |
+| 14 | `([A-Za-z]awyer\|[A-Za-z]inn)\s` | **2.71** | 6.01 | **2.22x** | 5,629.6 | 209 |
+| 15 | `["'][^"']{0,30}[?!\.]["']` | **4.79** | 10.51 | **2.19x** | 3,190.7 | 8,898 |
+| 16 | `∞\|✓` | 1.61 | 1.09 | 0.68x | 9,501.5 | 2 |
+| 17 | `\p{Sm}` | 4.01 | 1.66 | 0.41x | 3,805.2 | 68 |
+| 18 | `(.*?,){13}z` | 5.44 | 0.49 | 0.09x | 2,807.3 | 0 |
+| **合计** | **18/18 全通过** | **58.76 ms** | **107.34 ms** | **1.83x** | — | **100% 一致** |
+
+#### 2. 多模式 WAF 规则套件（OWASP CRS 4.25.2）
+
+| 基准用例 | Dredge (MiB/s) | Vectorscan (MiB/s) | 对标 VS | Dredge DB（VS DB） | P99 延迟 | 命中数 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `xss28_block_sm_mixed`（28 条） | **145.12** | 102.79 | **1.41x** | **548 KB** (1,860 KB) | 12.50 μs | 109 |
+| `rce33_block_sm_mixed`（33 条） | **17.94** | 10.91 | **1.64x** | **1,179 KB** (1,883 KB) | 87.95 μs | 8,533 |
+| `proto30_block_sm_mixed`（30 条） | 199.59 | 230.05 | 0.87x | **258 KB** (627 KB) | 7.54 μs | 11,075 |
+| `sqli53_block_sm_mixed`（53 条） | 30.83 | 42.01 | 0.73x | **1,849 KB** (3,000 KB) | 62.98 μs | 11,865 |
+| `rx266_block_sm_benign`（266 条） | **7.11** | 6.75 | **1.05x** | **7,873 KB** (10,750 KB) | 212.61 μs | 47,800 |
+| `rx266_block_sm_attack`（266 条） | **6.59** | 5.68 | **1.16x** | **7,873 KB** (10,750 KB) | 70.55 μs | 81,610 |
+| `rx266_block_sm_mixed`（266 条） | **7.05** | 6.64 | **1.06x** | **7,873 KB** (10,750 KB) | 222.28 μs | 47,463 |
+| `rx266_block_all_mixed`（266 条，全命中） | **3.79** | 3.34 | **1.13x** | **7,870 KB** (9,769 KB) | 416.10 μs | 3,960,818 |
+| `rx266_stream_sm_mixed`（266 条，流式） | 5.03 | 5.08 | 0.99x | **9,331 KB** (10,782 KB) | 296.77 μs | 47,463 |
+| `rx266_block_sm_mixed_8t`（266 条，8 线程） | **14.27** | 13.39 | **1.07x** | **7,873 KB** (10,750 KB) | 207.72 μs | 47,463 |
+| `pm5009_block_sm_benign`（5,009 字面量） | 577.83 | 772.41 | 0.75x | **703 KB** (746 KB) | 2.80 μs | 6,000 |
+| `pm5009_block_sm_attack`（5,009 字面量） | **351.45** | 282.66 | **1.24x** | **703 KB** (746 KB) | 1.67 μs | 1,739 |
+| `rx284_block_sm_mixed`（全量 284 条 CRS） | **5.22** | 编译失败（10 条） | **284/284 独占** | **10,467 KB** | 281.1 μs | 60,197 |
+
+`@pm` 多字面量规模扩展：`N=100` **`3,641.7 MiB/s`（`1.11x VS`, 16 KB）** · `N=300` `2,007.6 MiB/s`（`0.97x VS`, 39 KB） · `N=600` **`1,957.1 MiB/s`（`1.03x VS`, 71 KB）** · `N=2000` `1,371.4 MiB/s`（`0.96x VS`, 303 KB） · `N=5009` `581.3 MiB/s`（`0.75x VS`, 703 KB）。
+
 ### 能力矩阵
 
 | 维度 | 支持详情 |
 | :--- | :--- |
 | **扫描模式** | `Block`、`Streaming`（支持 `compress` / `expand` 压缩与 `reset`）、`Vectored` |
-| **多字面量引擎** | `SEP`（单字节 `SINGLEMATCH`）、`Noodle`、`TeddySlim`、`TeddyFat`、`TeddyFat512`、`FDR`（自适应 11–14 位） |
-| **自动机引擎** | `Sheng`（16 状态 `vpshufb`）、`Sheng64`（64 状态 `vpermb`）、`McClellan` DFA、`LimEx` NFA + `LazyDfaCache`、`LBR` / `Castle` |
-| **扩展语义** | `SOM_LEFTMOST`（`Small` / `Medium` / `Large`）、`SINGLEMATCH`、`QUIET`、`ExprExt`（`min_offset`、`max_offset`、`min_length`、`edit_distance`、`hamming_distance`） |
-| **逻辑组合** | 基于子规则 ID 的任意布尔逻辑表达式（`&`、`\|`、`!` 与括号嵌套） |
+| **多字面量引擎** | `SEP`（单字节 `SINGLEMATCH`）、`Noodle`、`TeddySlim`、`TeddyFat`、`TeddyFat512`、`Harry`、2B/3B-Trigram `FDR`、$\tau=8$ `Sync`、`DirectU16` / `PtrHash` / `MorphisHash-Flat` |
+| **自动机引擎** | `Hyperflex`（LU-MFPT 16/64/128）、`CsA`（同步计数集自动机）、`Sheng`/`Sheng64`、`McClellan` DFA、`LimEx` NFA + `FunnelTable` 零分配 `LazyDfaCache`、`LBR` / `Castle` |
+| **扩展语义** | `SOM_LEFTMOST`（`Small` / `Medium` / `Large`）、`SINGLEMATCH`、`QUIET`、`EXTENDED_BOOL`（`Pattern::ere`、`fuse_chain_ere`、`&` / `~` / 环视）、`ExprExt`（`min_offset`、`max_offset`、`min_length`、`edit_distance`、`hamming_distance`） |
+| **逻辑组合** | 基于子规则 ID 的任意布尔逻辑表达式（`&`、`\|`、`!` 与括号嵌套）与包含裁剪 |
 | **Chimera 捕获** | 完整捕获组、反向引用与环视，由 `dredge` 预过滤引擎加速 |
 
 ### 构建与测试
@@ -325,4 +425,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## License
 
-Licensed under the **BSD-3-Clause** license.
+Licensed under the **[Apache License, Version 2.0](LICENSE)** (`Apache-2.0`).

@@ -16,6 +16,9 @@ const CONFIRM_MODE_SMALL: u8 = 1;
 const CONFIRM_MODE_PTRHASH_LINEAR: u8 = 2;
 const CONFIRM_MODE_MORPHIS: u8 = 3;
 const CONFIRM_MODE_PTRHASH_CUBIC: u8 = 4;
+const CONFIRM_MODE_DIRECT_U16: u8 = 5;
+
+const DIRECT_HASH_PRIME: u64 = 0x0B4E_0EF3_7BC3_2127;
 
 #[inline(always)]
 fn confirm_bloom_pair(hx: u64, word_mask: usize) -> (usize, u64) {
@@ -264,6 +267,53 @@ impl<'a> ConfirmView<'a> {
     {
         let active_b32 = active_buckets as u32;
         match self.mode {
+            CONFIRM_MODE_DIRECT_U16 => {
+                let h = ((raw_u64 & self.hash_key_mask).wrapping_mul(self.ptr_view.seed)
+                    >> self.bloom_mask) as usize;
+                let start_p1 = unsafe { *self.slot_tags.as_ptr().cast::<u16>().add(h) } as usize;
+                if start_p1 == 0 {
+                    return true;
+                }
+                let start = start_p1 - 1;
+                let first = unsafe { &*self.slots.as_ptr().add(start) };
+                if !self.check_one_entry(
+                    first,
+                    raw_u64,
+                    total_avail,
+                    history,
+                    buf,
+                    end_pos,
+                    active_b32,
+                    active_groups,
+                    exhausted,
+                    last_ekey,
+                    on_hit,
+                ) {
+                    return false;
+                }
+                let extra_cnt = first.chain_len as usize;
+                if extra_cnt > 0 {
+                    for i in 1..=extra_cnt {
+                        let extra = unsafe { &*self.slots.as_ptr().add(start + i) };
+                        if !self.check_one_entry(
+                            extra,
+                            raw_u64,
+                            total_avail,
+                            history,
+                            buf,
+                            end_pos,
+                            active_b32,
+                            active_groups,
+                            exhausted,
+                            last_ekey,
+                            on_hit,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
             CONFIRM_MODE_PTRHASH_LINEAR | CONFIRM_MODE_PTRHASH_CUBIC => {
                 let canon_key = raw_u64 & self.hash_key_mask;
                 let hx = ptr_hash_u64(canon_key, self.ptr_view.seed);
@@ -763,6 +813,60 @@ pub fn compile_confirm(
             hash_width: hash_width as u8,
             bucket_fn_kind: BUCKET_FN_LINEAR,
             mode: CONFIRM_MODE_MORPHIS,
+            pad: [0; 5],
+        });
+    }
+
+    let total_entries: usize = key_groups.values().map(Vec::len).sum();
+    if !builder.compact_mphf()
+        && unique_keys.len() <= 2048
+        && total_entries > 0
+        && total_entries < u16::MAX as usize
+    {
+        let mult = if unique_keys.len() <= 256 { 4 } else { 2 };
+        let num_buckets = (unique_keys.len() * mult)
+            .next_power_of_two()
+            .clamp(16, 4096);
+        let n_bits = num_buckets.trailing_zeros();
+        let shift = 64 - n_bits;
+
+        let mut bucket_lists: Vec<Vec<ConfirmEntry>> = vec![Vec::new(); num_buckets];
+        for (canon_key, grp) in key_groups {
+            let h = (canon_key.wrapping_mul(DIRECT_HASH_PRIME) >> shift) as usize;
+            bucket_lists[h].extend(grp);
+        }
+
+        let mut direct_idx = vec![0u16; num_buckets];
+        let mut flat_slots = Vec::with_capacity(total_entries);
+        for (b, mut list) in bucket_lists.into_iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let start = flat_slots.len();
+            direct_idx[b] = (start + 1) as u16;
+            let chain_len = u16::try_from(list.len() - 1).expect("direct confirm chain exceeds u16");
+            list[0].chain_len = chain_len;
+            flat_slots.extend(list);
+        }
+
+        let idx_off = builder.push_aligned_bytes(2, bytemuck::cast_slice(&direct_idx));
+        let slots_off = builder.push_slice(&flat_slots);
+        let targets_off = builder.push_slice(&targets);
+        let mut direct_meta = PtrHashMeta::zeroed();
+        direct_meta.seed = DIRECT_HASH_PRIME;
+        return builder.push_pod(&ConfirmHeader {
+            ptr_meta: direct_meta,
+            hash_key_mask,
+            bloom: SliceOffset::empty(),
+            slot_tags: idx_off,
+            slots: slots_off,
+            overflow: SliceOffset::empty(),
+            targets: targets_off,
+            morphis_meta: Offset::null(),
+            bloom_mask: shift,
+            hash_width: hash_width as u8,
+            bucket_fn_kind: BUCKET_FN_LINEAR,
+            mode: CONFIRM_MODE_DIRECT_U16,
             pad: [0; 5],
         });
     }
