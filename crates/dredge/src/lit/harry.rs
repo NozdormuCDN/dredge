@@ -594,7 +594,7 @@ where
     }
 
     let mut pos = eff_start;
-    if buf.len() <= 64 || pos < 7 {
+    if buf.len() <= 64 || pos < 8 {
         let mut zone = [0u8; 80];
         let h_take = hist_len.min(16);
         if h_take > 0 {
@@ -857,7 +857,7 @@ where
     }
 
     let mut pos = eff_start;
-    if buf.len() <= 32 || pos < 7 {
+    if buf.len() <= 32 || pos < 8 {
         let mut zone = [0u8; 48];
         let h_take = hist_len.min(16);
         if h_take > 0 {
@@ -1186,6 +1186,51 @@ mod tests {
     use super::*;
     use crate::common::{Arch, ModeTag, Platform};
     use crate::lit::fdr::{compile_fdr, exec_fdr};
+
+    #[test]
+    fn harry_eight_byte_matches_at_block_boundaries() {
+        let host = crate::common::host_platform();
+        let needle = b"abcdefgh";
+        let lits = vec![LiteralDef {
+            bytes: needle.to_vec(),
+            caseless: false,
+            groups: 1,
+            report_id: ReportId(1),
+            ekey: u32::MAX,
+            bucket: 0,
+        }];
+        let mut builder = BytecodeBuilder::new(ModeTag::Block, host);
+        let off = compile_harry(&mut builder, lits.clone());
+        let harry = builder.finish(off.raw_offset());
+        let header = harry.get_pod(off).unwrap();
+        let mut builder = BytecodeBuilder::new(ModeTag::Block, host);
+        let off = compile_fdr(&mut builder, lits);
+        let fdr = builder.finish(off.raw_offset());
+        let fdr_header = fdr.get_pod(off).unwrap();
+
+        for len in (32..=39).chain(64..=71) {
+            let mut buf = vec![0; len];
+            buf[..8].copy_from_slice(needle);
+            buf[len - 8..].copy_from_slice(needle);
+            let mut expected = Vec::new();
+            exec_fdr(&fdr, fdr_header, &[], &buf, 0, &mut 1, &mut None, SimdLevel::Scalar,
+                &mut |r, e, l, _, _| { expected.push((r, e, l)); true });
+            assert_eq!(expected, [(ReportId(1), 7, 8), (ReportId(1), len - 1, 8)]);
+
+            // Both start offsets include the first legal match end (7).
+            for start in [0, 7] {
+                for level in [SimdLevel::Scalar, SimdLevel::Avx2, SimdLevel::Avx512Vbmi] {
+                    if level > host.simd_level {
+                        continue;
+                    }
+                    let mut hits = Vec::new();
+                    exec_harry(&harry, header, &[], &buf, start, &mut 1, &mut None, level,
+                        &mut |r, e, l, _, _| { hits.push((r, e, l)); true });
+                    assert_eq!(hits, expected, "len={len} start={start} level={level:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn harry_matches_fdr_across_boundaries_and_scales() {
