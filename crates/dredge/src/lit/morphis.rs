@@ -87,7 +87,7 @@ fn ribbon_row_params(
     (base_col + local_off, mask)
 }
 
-/// Fallback seed entry for rare outlier buckets whose Golomb-Rice quotient reaches [`GR_ESCAPE_Q`].
+/// Fallback seed entry for rare outlier buckets whose Golomb-Rice quotient reaches `GR_ESCAPE_Q`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct GrEscape {

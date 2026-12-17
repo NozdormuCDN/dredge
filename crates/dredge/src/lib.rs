@@ -1,5 +1,9 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
-#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+#![allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::needless_range_loop
+)]
 
 pub mod api;
 pub mod common;
