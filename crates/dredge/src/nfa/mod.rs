@@ -15,8 +15,7 @@ use crate::nfa::csa::{
     init_csa_state, try_compile_csa,
 };
 use crate::nfa::hyperflex::{
-    HyperflexHeader, check_hyperflex_accepts_at_end, exec_hyperflex,
-    try_compile_hyperflex_from_raw,
+    HyperflexHeader, check_hyperflex_accepts_at_end, exec_hyperflex, try_compile_hyperflex_from_raw,
 };
 use crate::nfa::limex::{
     LazyDfaCache, LimExHeader, check_limex_accepts_at_end, compile_limex, exec_lazy_dfa_slice,
@@ -237,8 +236,7 @@ pub(crate) fn compile_automaton_from_raw_with_meta(
     let auto_backend = builder.automaton_backend();
     if auto_backend != AutomatonBackend::Legacy {
         let force_hf = auto_backend == AutomatonBackend::Hyperflex;
-        if let Some(off) =
-            try_compile_hyperflex_from_raw(builder, &min_raw, allow_direct, force_hf)
+        if let Some(off) = try_compile_hyperflex_from_raw(builder, &min_raw, allow_direct, force_hf)
         {
             return builder.push_pod(&AutomatonHeader {
                 kind: AUTO_HYPERFLEX,
@@ -386,8 +384,7 @@ fn compile_automaton_inner(
         }
         if let Some(raw) = determinize_ng_minimized(ng, det_limit) {
             let force_hf = auto_backend == AutomatonBackend::Hyperflex;
-            if let Some(off) =
-                try_compile_hyperflex_from_raw(builder, &raw, allow_direct, force_hf)
+            if let Some(off) = try_compile_hyperflex_from_raw(builder, &raw, allow_direct, force_hf)
             {
                 return builder.push_pod(&AutomatonHeader {
                     kind: AUTO_HYPERFLEX,
@@ -586,7 +583,15 @@ where
             let hdr = slab
                 .get_pod(Offset::<CsaHeader>::from_raw(auto.engine_offset))
                 .unwrap();
-            exec_csa_slice(slab, hdr, start_anch, run_buf, is_eod, level, &mut adj_report)
+            exec_csa_slice(
+                slab,
+                hdr,
+                start_anch,
+                run_buf,
+                is_eod,
+                level,
+                &mut adj_report,
+            )
         }
         AUTO_LIMEX => {
             let hdr = slab
@@ -721,8 +726,15 @@ where
             let hdr = slab
                 .get_pod(Offset::<ShengHeader>::from_raw(auto.engine_offset))
                 .unwrap();
-            let (next_s, ok) =
-                exec_sheng(slab, hdr, state_buf[0], run_buf, is_eod, level, &mut adj_report);
+            let (next_s, ok) = exec_sheng(
+                slab,
+                hdr,
+                state_buf[0],
+                run_buf,
+                is_eod,
+                level,
+                &mut adj_report,
+            );
             state_buf[0] = next_s;
             ok
         }
@@ -730,8 +742,15 @@ where
             let hdr = slab
                 .get_pod(Offset::<Sheng64Header>::from_raw(auto.engine_offset))
                 .unwrap();
-            let (next_s, ok) =
-                exec_sheng64(slab, hdr, state_buf[0], run_buf, is_eod, level, &mut adj_report);
+            let (next_s, ok) = exec_sheng64(
+                slab,
+                hdr,
+                state_buf[0],
+                run_buf,
+                is_eod,
+                level,
+                &mut adj_report,
+            );
             state_buf[0] = next_s;
             ok
         }
@@ -759,7 +778,15 @@ where
             let hdr = slab
                 .get_pod(Offset::<CsaHeader>::from_raw(auto.engine_offset))
                 .unwrap();
-            exec_csa(slab, hdr, state_buf, run_buf, is_eod, level, &mut adj_report)
+            exec_csa(
+                slab,
+                hdr,
+                state_buf,
+                run_buf,
+                is_eod,
+                level,
+                &mut adj_report,
+            )
         }
         AUTO_LIMEX => {
             let hdr = slab
@@ -767,10 +794,12 @@ where
                 .unwrap();
             let wc = hdr.word_count as usize;
             let cand_bytes = wc * 8;
-            let (cand_slice, prev_entered_slice) = state_buf[..cand_bytes * 2].split_at_mut(cand_bytes);
+            let (cand_slice, prev_entered_slice) =
+                state_buf[..cand_bytes * 2].split_at_mut(cand_bytes);
             let candidates: &mut [u64] = bytemuck::cast_slice_mut(cand_slice);
             let prev_entered: &mut [u64] = bytemuck::cast_slice_mut(prev_entered_slice);
-            let (next_bytes, entered_bytes) = scratch_buf[..cand_bytes * 2].split_at_mut(cand_bytes);
+            let (next_bytes, entered_bytes) =
+                scratch_buf[..cand_bytes * 2].split_at_mut(cand_bytes);
             let scratch_next: &mut [u64] = bytemuck::cast_slice_mut(next_bytes);
             let scratch_entered: &mut [u64] = bytemuck::cast_slice_mut(entered_bytes);
             scratch_entered.copy_from_slice(prev_entered);
@@ -808,7 +837,16 @@ where
     F: FnMut(ReportId, usize) -> bool,
 {
     if auto.kind != AUTO_LIMEX {
-        return exec_automaton(slab, auto, state_buf, scratch_buf, buf, is_eod, level, on_report);
+        return exec_automaton(
+            slab,
+            auto,
+            state_buf,
+            scratch_buf,
+            buf,
+            is_eod,
+            level,
+            on_report,
+        );
     }
     if is_eod
         && auto.has_req_byte != 0
@@ -913,7 +951,8 @@ where
             let init = slab.get_slice(hdr.init_anchored).unwrap();
             let mut cands = smallvec::SmallVec::<[u64; 8]>::from_slice(init);
             let cand_bytes = wc * 8;
-            let (next_bytes, entered_bytes) = scratch_buf[..cand_bytes * 2].split_at_mut(cand_bytes);
+            let (next_bytes, entered_bytes) =
+                scratch_buf[..cand_bytes * 2].split_at_mut(cand_bytes);
             let scratch_next: &mut [u64] = bytemuck::cast_slice_mut(next_bytes);
             let scratch_entered: &mut [u64] = bytemuck::cast_slice_mut(entered_bytes);
             scratch_entered.fill(0);

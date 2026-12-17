@@ -31,7 +31,9 @@ fn char_reach_algebra_and_byte_classes() {
     let collected: Vec<u8> = digits.iter().collect();
     assert_eq!(
         collected,
-        vec![b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'a']
+        vec![
+            b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'a'
+        ]
     );
 
     let dot = CharReach::dot(false);
@@ -143,14 +145,20 @@ fn expr_ext_and_report_manager_invariants() {
         max_offset: Some(10),
         ..ExprExt::default()
     };
-    assert_eq!(invalid_range.validate(), Err(ValidationError::MinOffsetExceedsMaxOffset));
+    assert_eq!(
+        invalid_range.validate(),
+        Err(ValidationError::MinOffsetExceedsMaxOffset)
+    );
 
     let invalid_distance = ExprExt {
         edit_distance: Some(1),
         hamming_distance: Some(1),
         ..ExprExt::default()
     };
-    assert_eq!(invalid_distance.validate(), Err(ValidationError::ConflictingApproximateModes));
+    assert_eq!(
+        invalid_distance.validate(),
+        Err(ValidationError::ConflictingApproximateModes)
+    );
 
     let valid_ext = ExprExt {
         min_offset: Some(4),
@@ -179,7 +187,10 @@ fn expr_ext_and_report_manager_invariants() {
 
     let r2 = rm.register_external(PatternId(200), PatternFlags::QUIET, None, SomMode::Leftmost);
     assert_ne!(r1, r2);
-    assert!(matches!(rm.get(r2).kind, ReportKind::External { quiet: true, .. }));
+    assert!(matches!(
+        rm.get(r2).kind,
+        ReportKind::External { quiet: true, .. }
+    ));
     assert_eq!(rm.exhaustion_key_count(), 1);
 }
 

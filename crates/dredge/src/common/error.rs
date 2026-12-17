@@ -1,6 +1,6 @@
 use crate::common::slab::ModeTag;
-use thiserror::Error;
 use dredge_syntax::{PatternId, ValidationError};
+use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CompileError {

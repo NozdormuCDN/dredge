@@ -28,9 +28,21 @@ fn single_and_short_literals_with_serialization_and_terminate() {
     assert_eq!(
         events,
         vec![
-            MatchEvent { id: PatternId(1), from: 0, to: 12 },
-            MatchEvent { id: PatternId(2), from: 0, to: 20 },
-            MatchEvent { id: PatternId(1), from: 0, to: 43 },
+            MatchEvent {
+                id: PatternId(1),
+                from: 0,
+                to: 12
+            },
+            MatchEvent {
+                id: PatternId(2),
+                from: 0,
+                to: 20
+            },
+            MatchEvent {
+                id: PatternId(1),
+                from: 0,
+                to: 43
+            },
         ]
     );
 
@@ -70,8 +82,16 @@ fn literal_som_and_offset_constraints() {
     assert_eq!(
         hits,
         vec![
-            MatchEvent { id: PatternId(10), from: 6, to: 11 },
-            MatchEvent { id: PatternId(20), from: 0, to: 17 },
+            MatchEvent {
+                id: PatternId(10),
+                from: 6,
+                to: 11
+            },
+            MatchEvent {
+                id: PatternId(20),
+                from: 0,
+                to: 17
+            },
         ]
     );
 }
@@ -214,7 +234,11 @@ fn sep_single_byte_singlematch_and_13bit_fdr_table_budget() {
     let mut owned: Vec<(u32, String, PatternFlags)> = Vec::with_capacity(3116);
     owned.push((1, "j".to_string(), PatternFlags::SINGLEMATCH));
     owned.push((2, "&".to_string(), PatternFlags::SINGLEMATCH));
-    owned.push((3, "q".to_string(), PatternFlags::SINGLEMATCH | PatternFlags::CASELESS));
+    owned.push((
+        3,
+        "q".to_string(),
+        PatternFlags::SINGLEMATCH | PatternFlags::CASELESS,
+    ));
     owned.push((4, "MZ".to_string(), PatternFlags::SINGLEMATCH));
     owned.push((5, "2=".to_string(), PatternFlags::SINGLEMATCH));
     for i in 6..=3116u32 {
@@ -263,7 +287,9 @@ fn sep_single_byte_singlematch_and_13bit_fdr_table_budget() {
     let table_slice = slab.get_slice(fdr.table).unwrap();
     assert!(table_slice.len() == 4096 || table_slice.len() == 8192);
 
-    let mut payload = b"xxMZ..&..j..Q..shared_duplicate_trigger_literal..long_http_header_signature_0007_end..".to_vec();
+    let mut payload =
+        b"xxMZ..&..j..Q..shared_duplicate_trigger_literal..long_http_header_signature_0007_end.."
+            .to_vec();
     payload.extend(std::iter::repeat_n(b'j', 4096));
     payload.extend(std::iter::repeat_n(b'&', 4096));
     payload.extend_from_slice(b"sig_3116");
@@ -400,4 +426,3 @@ fn fdr_zones_boundaries_history_and_dynamic_groups() {
         }
     }
 }
-

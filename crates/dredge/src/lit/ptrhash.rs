@@ -41,8 +41,8 @@ pub fn ptr_bucket(hx_hi: u64, num_buckets: u32, bucket_fn_kind: u8) -> usize {
         mul_high(hx_hi, num_buckets as u64) as usize
     } else {
         debug_assert_eq!(bucket_fn_kind, BUCKET_FN_CUBIC_EPS);
-        let x = mul_high(mul_high(hx_hi, hx_hi), (hx_hi >> 1) | (1u64 << 63)) / 256 * 255
-            + hx_hi / 256;
+        let x =
+            mul_high(mul_high(hx_hi, hx_hi), (hx_hi >> 1) | (1u64 << 63)) / 256 * 255 + hx_hi / 256;
         mul_high(x, num_buckets as u64) as usize
     }
 }
@@ -915,7 +915,8 @@ mod tests {
     fn small_n_sweep_and_duplicate_rejection() {
         for n in 1..=100 {
             let keys: Vec<u64> = (0..n as u64).collect();
-            let built = build_ptrhash_u64(&keys).unwrap_or_else(|| panic!("failed for small n={n}"));
+            let built =
+                build_ptrhash_u64(&keys).unwrap_or_else(|| panic!("failed for small n={n}"));
             let (slab, meta) = make_slab_and_meta(&built);
             let view = PtrHashView::new(&slab, &meta, built.bucket_fn_kind);
             let mut seen = vec![false; built.num_slots as usize];

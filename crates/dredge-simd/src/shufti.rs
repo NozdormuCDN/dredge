@@ -188,9 +188,8 @@ impl ShuftiMask {
             let lo = _mm_shuffle_epi8(v_lo, _mm_and_si128(c, low_mask));
             let hi = _mm_shuffle_epi8(v_hi, _mm_and_si128(_mm_srli_epi16(c, 4), low_mask));
             let valid_mask = (1u32 << end) - 1;
-            let non_zero =
-                (!_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(lo, hi), zero)) as u32)
-                    & valid_mask;
+            let non_zero = (!_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(lo, hi), zero)) as u32)
+                & valid_mask;
             if non_zero != 0 {
                 let highest = 31 - non_zero.leading_zeros() as usize;
                 return Some(highest);
@@ -215,10 +214,9 @@ impl ShuftiMask {
         while i + 32 <= len {
             let c = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
             let lo = _mm256_shuffle_epi8(v_lo, _mm256_and_si256(c, low_mask));
-            let hi =
-                _mm256_shuffle_epi8(v_hi, _mm256_and_si256(_mm256_srli_epi16(c, 4), low_mask));
-            let eq_zero = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), zero))
-                as u32;
+            let hi = _mm256_shuffle_epi8(v_hi, _mm256_and_si256(_mm256_srli_epi16(c, 4), low_mask));
+            let eq_zero =
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), zero)) as u32;
             let non_zero = !eq_zero;
             if non_zero != 0 {
                 return Some(i + non_zero.trailing_zeros() as usize);
@@ -229,10 +227,9 @@ impl ShuftiMask {
             let tail = len - 32;
             let c = unsafe { _mm256_loadu_si256(ptr.add(tail) as *const __m256i) };
             let lo = _mm256_shuffle_epi8(v_lo, _mm256_and_si256(c, low_mask));
-            let hi =
-                _mm256_shuffle_epi8(v_hi, _mm256_and_si256(_mm256_srli_epi16(c, 4), low_mask));
-            let eq_zero = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), zero))
-                as u32;
+            let hi = _mm256_shuffle_epi8(v_hi, _mm256_and_si256(_mm256_srli_epi16(c, 4), low_mask));
+            let eq_zero =
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), zero)) as u32;
             let non_zero = !eq_zero;
             if non_zero != 0 {
                 return Some(tail + non_zero.trailing_zeros() as usize);
@@ -257,8 +254,7 @@ impl ShuftiMask {
             let pos = end - 32;
             let c = unsafe { _mm256_loadu_si256(ptr.add(pos) as *const __m256i) };
             let lo = _mm256_shuffle_epi8(v_lo, _mm256_and_si256(c, low_mask));
-            let hi =
-                _mm256_shuffle_epi8(v_hi, _mm256_and_si256(_mm256_srli_epi16(c, 4), low_mask));
+            let hi = _mm256_shuffle_epi8(v_hi, _mm256_and_si256(_mm256_srli_epi16(c, 4), low_mask));
             let non_zero =
                 !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), zero)) as u32);
             if non_zero != 0 {
@@ -269,12 +265,11 @@ impl ShuftiMask {
         if end > 0 {
             let c = unsafe { _mm256_loadu_si256(ptr as *const __m256i) };
             let lo = _mm256_shuffle_epi8(v_lo, _mm256_and_si256(c, low_mask));
-            let hi =
-                _mm256_shuffle_epi8(v_hi, _mm256_and_si256(_mm256_srli_epi16(c, 4), low_mask));
+            let hi = _mm256_shuffle_epi8(v_hi, _mm256_and_si256(_mm256_srli_epi16(c, 4), low_mask));
             let valid_mask = (1u32 << end) - 1;
-            let non_zero =
-                !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), zero)) as u32)
-                    & valid_mask;
+            let non_zero = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), zero))
+                as u32)
+                & valid_mask;
             if non_zero != 0 {
                 return Some(31 - non_zero.leading_zeros() as usize);
             }
@@ -297,8 +292,7 @@ impl ShuftiMask {
         while i + 64 <= len {
             let c = unsafe { _mm512_loadu_si512(ptr.add(i) as *const __m512i) };
             let lo = _mm512_shuffle_epi8(v_lo, _mm512_and_si512(c, low_mask));
-            let hi =
-                _mm512_shuffle_epi8(v_hi, _mm512_and_si512(_mm512_srli_epi16(c, 4), low_mask));
+            let hi = _mm512_shuffle_epi8(v_hi, _mm512_and_si512(_mm512_srli_epi16(c, 4), low_mask));
             let non_zero = _mm512_test_epi8_mask(lo, hi);
             if non_zero != 0 {
                 return Some(i + non_zero.trailing_zeros() as usize);
@@ -309,8 +303,7 @@ impl ShuftiMask {
             let tail = len - 64;
             let c = unsafe { _mm512_loadu_si512(ptr.add(tail) as *const __m512i) };
             let lo = _mm512_shuffle_epi8(v_lo, _mm512_and_si512(c, low_mask));
-            let hi =
-                _mm512_shuffle_epi8(v_hi, _mm512_and_si512(_mm512_srli_epi16(c, 4), low_mask));
+            let hi = _mm512_shuffle_epi8(v_hi, _mm512_and_si512(_mm512_srli_epi16(c, 4), low_mask));
             let non_zero = _mm512_test_epi8_mask(lo, hi);
             if non_zero != 0 {
                 return Some(tail + non_zero.trailing_zeros() as usize);

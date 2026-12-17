@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+use dredge::{
+    Block, Compiler, Database, Pattern, PatternFlags, PatternId, ScanControl, ScanStatus, Scratch,
+};
+use dredge_syntax::normalize_pcre_escapes;
 use fancy_regex::{Regex as FancyRegex, RegexBuilder as FancyRegexBuilder};
 use regex_automata::Input;
 use regex_automata::nfa::thompson::NFA;
@@ -7,10 +11,6 @@ use regex_automata::nfa::thompson::pikevm::{Cache as PikeCache, PikeVM};
 use regex_automata::util::captures::Captures as PikeCaptures;
 use regex_automata::util::syntax::Config as SyntaxConfig;
 use thiserror::Error;
-use dredge::{
-    Block, Compiler, Database, Pattern, PatternFlags, PatternId, ScanControl, ScanStatus, Scratch,
-};
-use dredge_syntax::normalize_pcre_escapes;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureMode {
@@ -60,14 +60,8 @@ pub enum ChimeraError {
 }
 
 enum VerifyEngine {
-    Pike {
-        vm: PikeVM,
-        group_len: usize,
-    },
-    Fancy {
-        re: FancyRegex,
-        group_len: usize,
-    },
+    Pike { vm: PikeVM, group_len: usize },
+    Fancy { re: FancyRegex, group_len: usize },
 }
 
 struct CompiledChimeraRule {
@@ -94,7 +88,10 @@ impl ChimeraCompiler {
         self
     }
 
-    pub fn compile(&self, patterns: &[ChimeraPattern<'_>]) -> Result<ChimeraDatabase, ChimeraError> {
+    pub fn compile(
+        &self,
+        patterns: &[ChimeraPattern<'_>],
+    ) -> Result<ChimeraDatabase, ChimeraError> {
         if patterns.is_empty() {
             return Err(ChimeraError::EmptyPatternSet);
         }
@@ -112,7 +109,10 @@ impl ChimeraCompiler {
                 );
                 let syn_cfg = SyntaxConfig::new()
                     .utf8(false)
-                    .unicode(pat.flags.contains(PatternFlags::UCP) || pat.flags.contains(PatternFlags::UTF8))
+                    .unicode(
+                        pat.flags.contains(PatternFlags::UCP)
+                            || pat.flags.contains(PatternFlags::UTF8),
+                    )
                     .case_insensitive(pat.flags.contains(PatternFlags::CASELESS))
                     .dot_matches_new_line(pat.flags.contains(PatternFlags::DOTALL))
                     .multi_line(pat.flags.contains(PatternFlags::MULTILINE));
@@ -162,10 +162,14 @@ impl ChimeraCompiler {
                 .iter()
                 .map(|(idx, s, f)| Pattern::regex(*idx, s.as_str(), *f))
                 .collect();
-            Some(Compiler::new().compile_block(&pats).map_err(|e| ChimeraError::Compile {
-                id: patterns[0].id,
-                message: e.to_string(),
-            })?)
+            Some(
+                Compiler::new()
+                    .compile_block(&pats)
+                    .map_err(|e| ChimeraError::Compile {
+                        id: patterns[0].id,
+                        message: e.to_string(),
+                    })?,
+            )
         };
 
         Ok(ChimeraDatabase {
@@ -177,7 +181,10 @@ impl ChimeraCompiler {
     }
 }
 
-fn build_fancy(pat: &ChimeraPattern<'_>, backtrack_limit: usize) -> Result<VerifyEngine, ChimeraError> {
+fn build_fancy(
+    pat: &ChimeraPattern<'_>,
+    backtrack_limit: usize,
+) -> Result<VerifyEngine, ChimeraError> {
     let mut inline_flags = String::new();
     if pat.flags.contains(PatternFlags::CASELESS) {
         inline_flags.push('i');
@@ -280,7 +287,8 @@ fn synthesize_prefilter_regex(expr: &str) -> Option<String> {
                 && (depth == 0 || (depth == 1 && positive_look_depth1))
                 && matches!(n, b'.' | b'-' | b'/' | b':' | b';' | b'=' | b'@' | b'_')
             {
-                let optional_next = i + 2 < bytes.len() && matches!(bytes[i + 2], b'?' | b'*' | b'{');
+                let optional_next =
+                    i + 2 < bytes.len() && matches!(bytes[i + 2], b'?' | b'*' | b'{');
                 if !optional_next {
                     cur.push('\\');
                     cur.push(n as char);
@@ -345,7 +353,10 @@ fn synthesize_prefilter_regex(expr: &str) -> Option<String> {
 
         let active_ctx = depth == 0 || (depth == 1 && positive_look_depth1);
         let is_plain = b.is_ascii_alphanumeric()
-            || matches!(b, b'_' | b'=' | b':' | b';' | b'@' | b'<' | b'>' | b'/' | b' ');
+            || matches!(
+                b,
+                b'_' | b'=' | b':' | b';' | b'@' | b'<' | b'>' | b'/' | b' '
+            );
         let optional_next = i + 1 < bytes.len() && matches!(bytes[i + 1], b'?' | b'*' | b'{');
         if active_ctx && is_plain && !optional_next {
             cur.push(b as char);
@@ -488,9 +499,9 @@ impl ChimeraDatabase {
                     };
                     let mut search_pos = 0usize;
                     while search_pos <= text.len() {
-                        let res = re.captures_from_pos(text, search_pos).map_err(|_| {
-                            ChimeraError::MatchLimitExceeded { id: rule.id }
-                        })?;
+                        let res = re
+                            .captures_from_pos(text, search_pos)
+                            .map_err(|_| ChimeraError::MatchLimitExceeded { id: rule.id })?;
                         let Some(caps) = res else {
                             break;
                         };

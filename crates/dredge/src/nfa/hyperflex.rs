@@ -361,7 +361,7 @@ fn evaluate_hot_region_lu(raw: &RawDfa, hot: &[usize], cls_prob: &[f64]) -> Mfpt
 
     let mut t_nodes = Vec::with_capacity(m - 1);
     let mut hi_to_ti = vec![usize::MAX; m];
-    for ( hi, &tr ) in is_trans.iter().enumerate().skip(1) {
+    for (hi, &tr) in is_trans.iter().enumerate().skip(1) {
         if tr {
             hi_to_ti[hi] = t_nodes.len();
             t_nodes.push(hi);
@@ -760,8 +760,7 @@ fn select_hot_region(
                     ret_prob += cls_prob[c];
                 }
             }
-            let gain =
-                cur_eval.cold_flux[w] * (ret_prob + 0.05) / (1.0 - self_loop[w]).max(0.05);
+            let gain = cur_eval.cold_flux[w] * (ret_prob + 0.05) / (1.0 - self_loop[w]).max(0.05);
             add_cands.push((gain, w));
         }
         if add_cands.is_empty() {
@@ -802,7 +801,9 @@ fn select_hot_region(
 #[inline]
 fn compute_expected_cpb(batch_len: usize, hot_cpb: f64, eval: &MfptEval) -> f64 {
     let b = batch_len as f64;
-    let p_stay = (1.0 - eval.leak_per_byte).clamp(0.0, 1.0).powi(batch_len as i32);
+    let p_stay = (1.0 - eval.leak_per_byte)
+        .clamp(0.0, 1.0)
+        .powi(batch_len as i32);
     let p_esc = 1.0 - p_stay;
     let cold = eval.cold_steps;
     let total_cycles = b * hot_cpb + p_esc * (14.0 + 3.8 * b + 4.0 * cold);
@@ -881,7 +882,8 @@ fn choose_best_tier(
     // Candidate 2 & 3: Hyperflex-64 (`vpermb` l=8 tree) and Hyperflex-128 (`vpermi2b` l=4 dual-chain) on AVX-512VBMI.
     #[cfg(target_arch = "x86_64")]
     if level >= SimdLevel::Avx512Vbmi && cand_count >= 15 {
-        if let Some((hot64, eval64)) = select_hot_region(raw, 63, &cls_prob, &cls_width, forced_cold)
+        if let Some((hot64, eval64)) =
+            select_hot_region(raw, 63, &cls_prob, &cls_width, forced_cold)
         {
             let use_direct = allow_direct && alpha > 48 && total <= 64;
             let base_cpb = if use_direct { 0.78 } else { 0.86 };
@@ -1558,7 +1560,6 @@ where
     (raw_s, true)
 }
 
-
 #[allow(clippy::too_many_arguments)]
 fn exec_hf_scalar<F>(
     hdr: &HyperflexHeader,
@@ -1616,7 +1617,8 @@ where
         let cls = ec_map[buf[pos] as usize] as usize;
         raw_s = cold_trans[((raw_s as usize) << shift) + cls];
         pos += 1;
-        if raw_s >= accept_min && !fire_accept_list(sr_table, pool, raw_s as usize, pos, on_report) {
+        if raw_s >= accept_min && !fire_accept_list(sr_table, pool, raw_s as usize, pos, on_report)
+        {
             return (raw_s, false);
         }
     }
@@ -1626,7 +1628,6 @@ where
     }
     (raw_s, true)
 }
-
 
 /// Hyperflex-16 (`SSSE3` / `AVX2` / `AVX-512` 128-bit `_mm_shuffle_epi8` l=8 complete binary tree).
 /// Note operand order of `_mm_shuffle_epi8(later_table, earlier_idx)`.
@@ -1776,8 +1777,9 @@ where
                             let cls =
                                 unsafe { *ec_map.get_unchecked(*buf.get_unchecked(pos) as usize) }
                                     as usize;
-                            raw_s =
-                                unsafe { *cold_trans.get_unchecked(((raw_s as usize) << shift) + cls) };
+                            raw_s = unsafe {
+                                *cold_trans.get_unchecked(((raw_s as usize) << shift) + cls)
+                            };
                             pos += 1;
                             if raw_s == 0 {
                                 return (0, true);
@@ -1856,7 +1858,6 @@ where
     }
     (raw_s, true)
 }
-
 
 /// Hyperflex-64 (`AVX-512VBMI` `_mm512_permutexvar_epi8` l=8 complete binary tree).
 /// Note operand order of `_mm512_permutexvar_epi8(earlier_idx, later_table)`.
@@ -1966,8 +1967,7 @@ where
 
                             let c0_7 = _mm512_permutexvar_epi8(c0123, c4567);
                             let nv = _mm512_permutexvar_epi8(v_s, c0_7);
-                            let ns =
-                                (_mm_cvtsi128_si32(_mm512_castsi512_si128(nv)) as u8) & 0x3F;
+                            let ns = (_mm_cvtsi128_si32(_mm512_castsi512_si128(nv)) as u8) & 0x3F;
                             (nv, ns)
                         };
                         v_s = next_vs;
@@ -2007,8 +2007,9 @@ where
                             let cls =
                                 unsafe { *ec_map.get_unchecked(*buf.get_unchecked(pos) as usize) }
                                     as usize;
-                            raw_s =
-                                unsafe { *cold_trans.get_unchecked(((raw_s as usize) << shift) + cls) };
+                            raw_s = unsafe {
+                                *cold_trans.get_unchecked(((raw_s as usize) << shift) + cls)
+                            };
                             pos += 1;
                             if raw_s == 0 {
                                 return (0, true);
@@ -2086,7 +2087,6 @@ where
     (raw_s, true)
 }
 
-
 /// Hyperflex-128 (`AVX-512VBMI` `_mm512_permutex2var_epi8` l=4 asymmetric dual-chain, 5 ops / 4 bytes).
 /// Note operand order of `_mm512_permutex2var_epi8(later_lo, earlier_idx, later_hi)`.
 #[cfg(target_arch = "x86_64")]
@@ -2151,9 +2151,9 @@ where
                     while pos + 4 <= len {
                         let s_prev = s_cur;
                         let (next_vs, next_scur) = unsafe {
-                            let i0 =
-                                (*ec_map.get_unchecked(*buf.get_unchecked(pos) as usize) as usize)
-                                    * 2;
+                            let i0 = (*ec_map.get_unchecked(*buf.get_unchecked(pos) as usize)
+                                as usize)
+                                * 2;
                             let i1 = (*ec_map.get_unchecked(*buf.get_unchecked(pos + 1) as usize)
                                 as usize)
                                 * 2;
@@ -2183,8 +2183,7 @@ where
 
                             // Merge (1 op, total = 5 vpermi2b / 4 bytes)
                             let nv = _mm512_permutex2var_epi8(a23, s2, b23);
-                            let ns =
-                                (_mm_cvtsi128_si32(_mm512_castsi512_si128(nv)) as u8) & 0x7F;
+                            let ns = (_mm_cvtsi128_si32(_mm512_castsi512_si128(nv)) as u8) & 0x7F;
                             (nv, ns)
                         };
                         v_s = next_vs;
@@ -2224,8 +2223,9 @@ where
                             let cls =
                                 unsafe { *ec_map.get_unchecked(*buf.get_unchecked(pos) as usize) }
                                     as usize;
-                            raw_s =
-                                unsafe { *cold_trans.get_unchecked(((raw_s as usize) << shift) + cls) };
+                            raw_s = unsafe {
+                                *cold_trans.get_unchecked(((raw_s as usize) << shift) + cls)
+                            };
                             pos += 1;
                             if raw_s == 0 {
                                 return (0, true);
@@ -2302,7 +2302,6 @@ where
     }
     (raw_s, true)
 }
-
 
 /// Advance through `buf[pos..]` using `Hyperflex` SIMD + `AccelScheme` ONLY while remaining
 /// strictly inside `< hdr.hot_limit`. Stops cleanly at the start of any escaping batch (`sink_id`)
@@ -2391,8 +2390,10 @@ pub(crate) fn advance_hyperflex_hot_only(
                             _mm_loadu_si128(hv_ptr.add(i7)),
                             _mm_loadu_si128(hv_ptr.add(i6)),
                         );
-                        let c0_7 =
-                            _mm_shuffle_epi8(_mm_shuffle_epi8(c67, c45), _mm_shuffle_epi8(c23, c01));
+                        let c0_7 = _mm_shuffle_epi8(
+                            _mm_shuffle_epi8(c67, c45),
+                            _mm_shuffle_epi8(c23, c01),
+                        );
                         let nv = _mm_shuffle_epi8(c0_7, v_s);
                         let ns = (_mm_cvtsi128_si32(nv) as u8) & 0x0F;
                         (nv, ns)
@@ -2424,20 +2425,18 @@ pub(crate) fn advance_hyperflex_hot_only(
             }
             HF_KIND_64_EC | HF_KIND_64_DIRECT
                 if level >= SimdLevel::Avx512Vbmi && pos + 8 <= len =>
-            {
-                unsafe {
-                    return advance_hf64_vbmi_hot(
-                        hdr,
-                        slab.get_slice(hdr.hot_vectors).unwrap(),
-                        accels,
-                        raw_s,
-                        buf,
-                        pos,
-                        min_accel_offset,
-                        level,
-                    );
-                }
-            }
+            unsafe {
+                return advance_hf64_vbmi_hot(
+                    hdr,
+                    slab.get_slice(hdr.hot_vectors).unwrap(),
+                    accels,
+                    raw_s,
+                    buf,
+                    pos,
+                    min_accel_offset,
+                    level,
+                );
+            },
             HF_KIND_128_EC if level >= SimdLevel::Avx512Vbmi && pos + 4 <= len => unsafe {
                 return advance_hf128_vbmi_hot(
                     hdr,
@@ -2490,10 +2489,14 @@ pub(crate) fn advance_hyperflex_hot_only(
                             *ec_map.get_unchecked(b7) as usize,
                         )
                     };
-                    let c01 = vqtbl1q_u8(vld1q_u8(hv_ptr.add(i1 * 16)), vld1q_u8(hv_ptr.add(i0 * 16)));
-                    let c23 = vqtbl1q_u8(vld1q_u8(hv_ptr.add(i3 * 16)), vld1q_u8(hv_ptr.add(i2 * 16)));
-                    let c45 = vqtbl1q_u8(vld1q_u8(hv_ptr.add(i5 * 16)), vld1q_u8(hv_ptr.add(i4 * 16)));
-                    let c67 = vqtbl1q_u8(vld1q_u8(hv_ptr.add(i7 * 16)), vld1q_u8(hv_ptr.add(i6 * 16)));
+                    let c01 =
+                        vqtbl1q_u8(vld1q_u8(hv_ptr.add(i1 * 16)), vld1q_u8(hv_ptr.add(i0 * 16)));
+                    let c23 =
+                        vqtbl1q_u8(vld1q_u8(hv_ptr.add(i3 * 16)), vld1q_u8(hv_ptr.add(i2 * 16)));
+                    let c45 =
+                        vqtbl1q_u8(vld1q_u8(hv_ptr.add(i5 * 16)), vld1q_u8(hv_ptr.add(i4 * 16)));
+                    let c67 =
+                        vqtbl1q_u8(vld1q_u8(hv_ptr.add(i7 * 16)), vld1q_u8(hv_ptr.add(i6 * 16)));
                     let c0_7 = vqtbl1q_u8(vqtbl1q_u8(c67, c45), vqtbl1q_u8(c23, c01));
                     let nv = vqtbl1q_u8(c0_7, v_s);
                     let ns = vgetq_lane_u8::<0>(nv) & 0x0F;
@@ -2760,7 +2763,11 @@ mod tests {
 
         let patterns = vec![
             Pattern::regex(1, r"^GET /[a-z0-9_/-]{1,12}\.php", PatternFlags::empty()),
-            Pattern::regex(2, r"(?i)select\s+[a-z0-9_*,]+\s+from", PatternFlags::empty()),
+            Pattern::regex(
+                2,
+                r"(?i)select\s+[a-z0-9_*,]+\s+from",
+                PatternFlags::empty(),
+            ),
             Pattern::regex(
                 3,
                 r"(?:union[\s/+*]+all[\s/+*]+select|benchmark\s*\(\s*\d{1,8}\s*,|sleep\s*\(\s*\d{1,4}\s*\))",
@@ -2772,8 +2779,16 @@ mod tests {
                 r"on(?:load|error|click|mouseover)\s*=\s*[a-zA-Z0-9_]{1,16}\s*\(",
                 PatternFlags::CASELESS,
             ),
-            Pattern::regex(6, r"<script[^>]{0,80}>.{0,120}</script>", PatternFlags::CASELESS | PatternFlags::DOTALL),
-            Pattern::regex(7, r"(?i)(?:etc/passwd|boot\.ini|win\.ini)", PatternFlags::SINGLEMATCH),
+            Pattern::regex(
+                6,
+                r"<script[^>]{0,80}>.{0,120}</script>",
+                PatternFlags::CASELESS | PatternFlags::DOTALL,
+            ),
+            Pattern::regex(
+                7,
+                r"(?i)(?:etc/passwd|boot\.ini|win\.ini)",
+                PatternFlags::SINGLEMATCH,
+            ),
         ];
 
         let payloads: &[&[u8]] = &[
@@ -2856,7 +2871,11 @@ mod tests {
             for payload in payloads {
                 let ref_block = run_blk(&db_blk_leg, payload);
                 assert_eq!(run_blk(&db_blk_hf, payload), ref_block, "block hf {plat:?}");
-                assert_eq!(run_blk(&db_blk_auto, payload), ref_block, "block auto {plat:?}");
+                assert_eq!(
+                    run_blk(&db_blk_auto, payload),
+                    ref_block,
+                    "block auto {plat:?}"
+                );
 
                 for chunk_sz in [1usize, 3, 7, 8, 16, 64] {
                     let ref_st = run_st(&db_st_leg, payload, chunk_sz);
@@ -2878,7 +2897,7 @@ mod tests {
     #[test]
     fn lu_mfpt_matches_neumann_series_and_activates_hf64_hf128() {
         use super::{
-            HF_KIND_64_EC, HF_KIND_64_DIRECT, HF_KIND_128_EC, compute_class_probs,
+            HF_KIND_64_DIRECT, HF_KIND_64_EC, HF_KIND_128_EC, compute_class_probs,
             evaluate_hot_region_lu, try_compile_hyperflex_from_raw,
         };
         use crate::common::{BytecodeBuilder, ModeTag, ReportManager};
@@ -2962,7 +2981,12 @@ mod tests {
             let mut b128 = BytecodeBuilder::new(ModeTag::Block, host);
             let off128 = try_compile_hyperflex_from_raw(&mut b128, &raw90, false, false).unwrap();
             let k128 = b128.read_pod(off128).kind;
-            assert_eq!(k128, HF_KIND_128_EC, "expected HF128 on {}-state DFA", raw90.transitions.len());
+            assert_eq!(
+                k128,
+                HF_KIND_128_EC,
+                "expected HF128 on {}-state DFA",
+                raw90.transitions.len()
+            );
         }
     }
 }

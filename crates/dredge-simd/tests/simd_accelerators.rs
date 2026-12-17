@@ -63,7 +63,10 @@ fn vermicelli_single_and_double_across_all_isa_levels() {
 
             assert_eq!(vermicelli_find_byte(&buf, b'k', true, lvl), expected_1);
             assert_eq!(vermicelli_rfind_byte(&buf, b'k', true, lvl), expected_r1);
-            assert_eq!(vermicelli_find_double(&buf, b'k', b'V', true, lvl), expected_2);
+            assert_eq!(
+                vermicelli_find_double(&buf, b'k', b'V', true, lvl),
+                expected_2
+            );
 
             let expected_exact = buf.iter().position(|&b| b == b'K');
             assert_eq!(vermicelli_find_byte(&buf, b'K', false, lvl), expected_exact);
@@ -81,8 +84,7 @@ fn packed_pair_matches_scalar_reference_across_alignments() {
 
     let mut arena = vec![b'a'; 420];
     let hit_pos = 137;
-    arena[hit_pos..hit_pos + needle.len()]
-        .copy_from_slice(b"HTTP://DREDGE.INTERNAL/API");
+    arena[hit_pos..hit_pos + needle.len()].copy_from_slice(b"HTTP://DREDGE.INTERNAL/API");
 
     for start_align in 0..35 {
         let hay = &arena[start_align..];
@@ -99,7 +101,10 @@ fn packed_pair_matches_scalar_reference_across_alignments() {
                 }
                 pos = abs + 1;
             }
-            assert!(found, "missing CI candidate at level {lvl:?}, align {start_align}");
+            assert!(
+                found,
+                "missing CI candidate at level {lvl:?}, align {start_align}"
+            );
         }
     }
 }

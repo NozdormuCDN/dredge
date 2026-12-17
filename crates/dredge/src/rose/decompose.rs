@@ -10,9 +10,9 @@ use crate::nfa::lbr::{
 use crate::nfa::mcclellan::determinize_ng;
 use crate::nfa::{AutomatonHeader, compile_automaton_fast_scan};
 use crate::rose::{ContiguousLookbehind, LookaroundCheck};
-use regex_syntax::hir::{Class, Hir, HirKind, Look, Repetition};
 use dredge_simd::TruffleMask;
 use dredge_syntax::{ExprExt, ParsedRegex, PatternFlags};
+use regex_syntax::hir::{Class, Hir, HirKind, Look, Repetition};
 
 pub struct LookaroundLitExtracted {
     pub trigger_lits: Vec<Vec<u8>>,
@@ -106,7 +106,10 @@ pub fn normalize_hir_for_rose(hir: &Hir) -> Hir {
     }
 
     if subs.len() >= 2
-        && matches!(subs[0].kind(), HirKind::Look(Look::StartLF | Look::StartCRLF))
+        && matches!(
+            subs[0].kind(),
+            HirKind::Look(Look::StartLF | Look::StartCRLF)
+        )
     {
         let rest_vec = subs[1..].to_vec();
         let rest_hir = Hir::concat(rest_vec.clone());
@@ -130,11 +133,7 @@ pub fn normalize_hir_for_rose(hir: &Hir) -> Hir {
     }
 }
 
-fn expand_small_hir_inner(
-    hir: &Hir,
-    caseless_mode: bool,
-    max_branches: usize,
-) -> Option<Vec<Hir>> {
+fn expand_small_hir_inner(hir: &Hir, caseless_mode: bool, max_branches: usize) -> Option<Vec<Hir>> {
     if extract_const_lit_set_with_limit(hir, caseless_mode, 1024).is_some() {
         return Some(vec![hir.clone()]);
     }
@@ -702,7 +701,11 @@ pub fn try_extract_lookaround_lit_ex(
             })
         }
         LeadSpec::ByteRun(reach, min_count) => {
-            let max_allowed = if mode == ModeTag::Block { 4096u32 } else { 96u32 };
+            let max_allowed = if mode == ModeTag::Block {
+                4096u32
+            } else {
+                96u32
+            };
             if min_count > max_allowed {
                 return None;
             }
@@ -820,9 +823,7 @@ pub fn try_extract_lit_suffix(
     let allow_rare_pair = !caseless_mode
         && lits.len() <= 2
         && lits.iter().all(|b| {
-            b.len() >= 2
-                && b[0] != b[1]
-                && b.iter().all(|&c| !c.is_ascii_alphabetic() && c != b' ')
+            b.len() >= 2 && b[0] != b[1] && b.iter().all(|&c| !c.is_ascii_alphabetic() && c != b' ')
         });
     let min_req = if start_anchored || allow_rare_pair {
         2usize
@@ -984,7 +985,8 @@ pub fn try_extract_leftfix_trigger_ex(
     let mut best: Option<Cand> = None;
 
     for a_start in 1..subs.len() {
-        let Some((lits, a_end)) = coalesce_lit_prefix_with_limit(&subs, a_start, caseless_mode, 1024)
+        let Some((lits, a_end)) =
+            coalesce_lit_prefix_with_limit(&subs, a_start, caseless_mode, 1024)
         else {
             continue;
         };
@@ -1000,8 +1002,8 @@ pub fn try_extract_leftfix_trigger_ex(
         if min_l < 3 && !is_short_rare {
             continue;
         }
-        let wide_tail =
-            a_end < subs.len() && starts_with_wide_unbounded_rep(&Hir::concat(subs[a_end..].to_vec()));
+        let wide_tail = a_end < subs.len()
+            && starts_with_wide_unbounded_rep(&Hir::concat(subs[a_end..].to_vec()));
 
         let relaxed = relax_leading_unanchored_rep(&subs[..a_start]);
         let prefix_hir = Hir::concat(relaxed);
@@ -1222,7 +1224,14 @@ pub fn pack_outfix_dfas(
                         && v.succs.iter().any(|&u| u >= NG_NUM_SPECIALS)
                         && v.reach.count() >= 64
                 });
-            (i, has_anch, eod_tail, sticky_single_accept, rare_req, start_ds_exit_reach(g))
+            (
+                i,
+                has_anch,
+                eod_tail,
+                sticky_single_accept,
+                rare_req,
+                start_ds_exit_reach(g),
+            )
         })
         .collect();
     indexed.sort_by_key(|(_, has_anch, eod_tail, sticky_acc, req, r)| {
@@ -1253,9 +1262,7 @@ pub fn pack_outfix_dfas(
         16usize
     };
 
-    let reach_exit_prob = |r: &CharReach| -> f64 {
-        r.iter().map(|b| http_probs[b as usize]).sum()
-    };
+    let reach_exit_prob = |r: &CharReach| -> f64 { r.iter().map(|b| http_probs[b as usize]).sum() };
 
     let effective_dfa_cpb = |raw: &crate::nfa::mcclellan::RawDfa, exit_reach: &CharReach| -> f64 {
         let base = crate::nfa::hyperflex::estimate_hyperflex_cpb(raw, simd_level).unwrap_or(5.0);
@@ -1284,8 +1291,7 @@ pub fn pack_outfix_dfas(
         let off: Offset<AutomatonHeader> = if let Some(raw) = cached_raw
             && !is_legacy
             && merged.chains.is_empty()
-            && (raw.transitions.len() <= 128
-                || !crate::nfa::csa::has_beneficial_csa_chain(&merged))
+            && (raw.transitions.len() <= 128 || !crate::nfa::csa::has_beneficial_csa_chain(&merged))
         {
             let (has_req_byte, req_byte, req_caseless) =
                 crate::nfa::find_eod_free_required_accept_byte(&merged);

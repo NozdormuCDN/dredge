@@ -1,10 +1,10 @@
 use crate::common::error::DatabaseError;
 use bytemuck::{Pod, Zeroable};
 use crc32fast::Hasher;
+use dredge_simd::Platform;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
-use dredge_simd::Platform;
 
 pub const DATABASE_MAGIC: u32 = 0x4452_4544;
 pub const DATABASE_VERSION: u32 = 1;

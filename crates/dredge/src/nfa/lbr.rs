@@ -1,7 +1,7 @@
 use crate::common::{CharReach, ReportId, SimdLevel, SliceOffset};
 use bytemuck::{Pod, Zeroable};
-use regex_syntax::hir::{Class, Hir, HirKind, Look};
 use dredge_simd::TruffleMask;
+use regex_syntax::hir::{Class, Hir, HirKind, Look};
 
 pub const MAX_CHAIN_STAGES: usize = 32;
 pub const MAX_LIT_SET_BRANCHES: usize = 32;
@@ -122,8 +122,14 @@ fn extract_const_lit_set_inner(
                     if c.is_ascii_alphabetic() {
                         let lo = c.to_ascii_lowercase();
                         let hi = c.to_ascii_uppercase();
-                        let has_lo = cls.ranges().iter().any(|r| r.start() <= lo && lo <= r.end());
-                        let has_hi = cls.ranges().iter().any(|r| r.start() <= hi && hi <= r.end());
+                        let has_lo = cls
+                            .ranges()
+                            .iter()
+                            .any(|r| r.start() <= lo && lo <= r.end());
+                        let has_hi = cls
+                            .ranges()
+                            .iter()
+                            .any(|r| r.start() <= hi && hi <= r.end());
                         if !(has_lo && has_hi) {
                             return None;
                         }
@@ -179,12 +185,8 @@ fn extract_const_lit_set_inner(
             }
             (!acc.is_empty()).then_some(acc)
         }
-        HirKind::Capture(cap) => {
-            extract_const_lit_set_inner(&cap.sub, caseless_mode, max_branches)
-        }
-        HirKind::Repetition(rep)
-            if rep.min >= 1 && rep.max == Some(rep.min) && rep.min <= 64 =>
-        {
+        HirKind::Capture(cap) => extract_const_lit_set_inner(&cap.sub, caseless_mode, max_branches),
+        HirKind::Repetition(rep) if rep.min >= 1 && rep.max == Some(rep.min) && rep.min <= 64 => {
             let sub = extract_const_lit_set_inner(&rep.sub, caseless_mode, max_branches)?;
             if sub.len() == 1 {
                 let mut out = Vec::with_capacity(sub[0].len() * (rep.min as usize));
@@ -222,9 +224,7 @@ fn extract_const_lit_set_inner(
                 Some(acc)
             }
         }
-        HirKind::Repetition(rep)
-            if rep.max.is_some_and(|mx| mx >= rep.min && mx <= 8) =>
-        {
+        HirKind::Repetition(rep) if rep.max.is_some_and(|mx| mx >= rep.min && mx <= 8) => {
             let mx = rep.max.unwrap();
             let sub = extract_const_lit_set_inner(&rep.sub, caseless_mode, max_branches)?;
             let mut out: Vec<Vec<u8>> = Vec::new();
@@ -323,7 +323,8 @@ pub fn coalesce_lit_prefix_with_limit(
     let mut acc: Vec<Vec<u8>> = vec![Vec::new()];
     let mut cursor = start;
     while cursor < subs.len() {
-        let Some(part) = extract_const_lit_set_with_limit(&subs[cursor], caseless_mode, max_branches)
+        let Some(part) =
+            extract_const_lit_set_with_limit(&subs[cursor], caseless_mode, max_branches)
         else {
             break;
         };
@@ -641,7 +642,9 @@ pub fn unpack_gap_state(spec: &LbrGapSpec, state_buf: &[u8], base_offset: u64) -
             }
             st
         }
-        _ => bytemuck::pod_read_unaligned(&state_buf[off..off + core::mem::size_of::<LbrGapState>()]),
+        _ => {
+            bytemuck::pod_read_unaligned(&state_buf[off..off + core::mem::size_of::<LbrGapState>()])
+        }
     }
 }
 
@@ -677,8 +680,7 @@ pub fn pack_gap_state(
                         bmap |= 1u64 << d;
                     }
                 }
-                let unscanned =
-                    chunk_end_abs.saturating_sub(gstate.scanned_up_to).min(255) as u8;
+                let unscanned = chunk_end_abs.saturating_sub(gstate.scanned_up_to).min(255) as u8;
                 match spec.pack_kind {
                     PACK_BITMAP_3B => {
                         state_buf[off..off + 2].copy_from_slice(&(bmap as u16).to_le_bytes());
@@ -721,7 +723,10 @@ fn rfind_bad_in_slice(
     let mut blk_end = len - tail_chk;
     while blk_end > 0 {
         let blk_start = blk_end.saturating_sub(64);
-        if inv_truffle.find(&slice[blk_start..blk_end], level).is_some() {
+        if inv_truffle
+            .find(&slice[blk_start..blk_end], level)
+            .is_some()
+        {
             for i in (blk_start..blk_end).rev() {
                 if !reach.contains(slice[i]) {
                     return Some(i);
@@ -843,7 +848,9 @@ fn has_any_bad_in_window(
         let local_end = (end_abs - chunk_base_offset) as usize;
         if local_start < local_end
             && local_end <= chunk.len()
-            && inv_truffle.find(&chunk[local_start..local_end], level).is_some()
+            && inv_truffle
+                .find(&chunk[local_start..local_end], level)
+                .is_some()
         {
             return true;
         }

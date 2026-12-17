@@ -1,7 +1,7 @@
 use crate::api::ReportDeliverer;
 use crate::common::{
-    AlignedSlab, MmBitLayout, MmBitMut, MmBitView, PACKED_REPORT_EXTERNAL,
-    PACKED_REPORT_SOM_LEFT, PackedReport, ReportId, SimdLevel,
+    AlignedSlab, MmBitLayout, MmBitMut, MmBitView, PACKED_REPORT_EXTERNAL, PACKED_REPORT_SOM_LEFT,
+    PackedReport, ReportId, SimdLevel,
 };
 use crate::lit::{collect_sep_hits, exec_hwlm, exec_hwlm_ex};
 use crate::nfa::lbr::{LbrChainHeader, LbrGapState, pack_gap_state, unpack_gap_state};
@@ -79,8 +79,7 @@ pub(crate) fn init_rose_state_ex(
         if !lbrs.is_empty() {
             let l_layout = MmBitLayout::new(lbrs.len() as u32);
             let m_off = rose.lbr_mmbit_off as usize;
-            MmBitMut::new(l_layout, &mut state_buf[m_off..m_off + l_layout.byte_len()])
-                .clear_all();
+            MmBitMut::new(l_layout, &mut state_buf[m_off..m_off + l_layout.byte_len()]).clear_all();
         }
     }
 
@@ -172,7 +171,11 @@ fn check_contiguous_lookbehind(
         let h_end_abs = win_end_abs.min(base_offset);
         let h_from = history.len() - ((base_offset - win_start_abs) as usize);
         let h_to = history.len() - ((base_offset - h_end_abs) as usize);
-        if clb.inv_truffle.find(&history[h_from..h_to], level).is_some() {
+        if clb
+            .inv_truffle
+            .find(&history[h_from..h_to], level)
+            .is_some()
+        {
             return false;
         }
     }
@@ -456,9 +459,8 @@ fn handle_role_hit(
         ROLE_LBR_STAGE => {
             let c_idx = role.target_index as usize;
             let s_idx = role.stage_or_win as usize;
-            let was_active =
-                MmBitView::new(lbr_mmbit_layout, &state_buf[lbr_mm_off..lbr_mm_end])
-                    .contains(c_idx as u32);
+            let was_active = MmBitView::new(lbr_mmbit_layout, &state_buf[lbr_mm_off..lbr_mm_end])
+                .contains(c_idx as u32);
             if !was_active && s_idx > 0 {
                 return;
             }
@@ -726,8 +728,7 @@ where
     }
     let (outfix_lazy_caches, rem_lazy_caches) =
         rose_lazy_caches[..total_lazy_slots].split_at_mut(outfixes.len());
-    let (suffix_lazy_caches, anch_lazy_caches) =
-        rem_lazy_caches.split_at_mut(suffixes.len());
+    let (suffix_lazy_caches, anch_lazy_caches) = rem_lazy_caches.split_at_mut(suffixes.len());
 
     if lbr_slot_map.len() < lbrs.len() {
         lbr_slot_map.resize(lbrs.len(), u32::MAX);
@@ -770,7 +771,15 @@ where
             None
         };
         let mut sep_hits = SmallVec::<[(usize, ReportId); 16]>::new();
-        collect_sep_hits(slab, sep_hdr, base_offset, chunk, ex_opt, level, &mut sep_hits);
+        collect_sep_hits(
+            slab,
+            sep_hdr,
+            base_offset,
+            chunk,
+            ex_opt,
+            level,
+            &mut sep_hits,
+        );
         for (rel_pos, rep_id) in sep_hits {
             let abs_to = base_offset + (rel_pos as u64) + 1;
             push_ext_hit(raw_hits, &mut seq_counter, rep_id, abs_to, Some(abs_to - 1));
@@ -1078,11 +1087,16 @@ where
                             .saturating_add(suf_entry.max_span as usize)
                             .min(chunk.len())
                     };
-                    (&chunk[start_local..max_end], is_eod && max_end == chunk.len())
+                    (
+                        &chunk[start_local..max_end],
+                        is_eod && max_end == chunk.len(),
+                    )
                 } else {
                     (&[][..], is_eod)
                 };
-                if is_eod || (suf_entry.max_span != u32::MAX && rem.len() == suf_entry.max_span as usize) {
+                if is_eod
+                    || (suf_entry.max_span != u32::MAX && rem.len() == suf_entry.max_span as usize)
+                {
                     exec_automaton_slice_cached(
                         slab,
                         &suf_entry.auto,
@@ -1186,7 +1200,9 @@ where
             let valid_len = if run.has_all_reach != 0 {
                 limit
             } else {
-                run.inv_truffle.find(&chunk[..limit], level).unwrap_or(limit)
+                run.inv_truffle
+                    .find(&chunk[..limit], level)
+                    .unwrap_or(limit)
             };
             for end_len in min_l..=valid_len {
                 push_ext_hit(
@@ -1221,7 +1237,13 @@ where
                     true,
                     level,
                     &mut |rep_id, local_end| {
-                        push_ext_hit(raw_hits, &mut seq_counter, rep_id, local_end as u64, Some(0));
+                        push_ext_hit(
+                            raw_hits,
+                            &mut seq_counter,
+                            rep_id,
+                            local_end as u64,
+                            Some(0),
+                        );
                         !stop_first
                     },
                 );

@@ -67,11 +67,7 @@ fn pair_encode(s0: u32, s1: u32) -> u32 {
 fn pair_decode(code: u32) -> (u32, u32) {
     let k = code.isqrt();
     let rem = code - k * k;
-    if rem < k {
-        (rem, k)
-    } else {
-        (k, rem - k)
-    }
+    if rem < k { (rem, k) } else { (k, rem - k) }
 }
 
 #[inline(always)]

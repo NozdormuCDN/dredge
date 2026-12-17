@@ -1,6 +1,9 @@
 mod support;
 
-use dredge::{Compiler, Database, ExprExt, Pattern, PatternFlags, ScanControl, SomHorizon, Streaming, Vectored};
+use dredge::{
+    Compiler, Database, ExprExt, Pattern, PatternFlags, ScanControl, SomHorizon, Streaming,
+    Vectored,
+};
 
 #[test]
 fn fuzzy_edit_and_hamming_distance_differential() {
@@ -38,7 +41,11 @@ fn fuzzy_edit_and_hamming_distance_differential() {
 #[test]
 fn logical_combinations_and_quiet_subpatterns_differential() {
     let patterns = [
-        Pattern::regex(1, "user=admin", PatternFlags::QUIET | PatternFlags::CASELESS),
+        Pattern::regex(
+            1,
+            "user=admin",
+            PatternFlags::QUIET | PatternFlags::CASELESS,
+        ),
         Pattern::regex(2, "action=delete", PatternFlags::QUIET),
         Pattern::regex(3, "role=auditor", PatternFlags::QUIET),
         Pattern::regex(4, "token=[a-f0-9]{6}", PatternFlags::empty()),
@@ -81,7 +88,11 @@ fn rose_hybrid_decomposition_lbr_and_ext_constraints_differential() {
             PatternFlags::empty(),
         ),
         Pattern::regex(3, "\\AMAGIC_HDR_[0-9]{4}", PatternFlags::empty()),
-        Pattern::regex(4, "START_BLOB_[a-z]{180,320}_END_BLOB", PatternFlags::empty()),
+        Pattern::regex(
+            4,
+            "START_BLOB_[a-z]{180,320}_END_BLOB",
+            PatternFlags::empty(),
+        ),
         Pattern::regex(5, "constrained_[0-9]+", PatternFlags::empty()).with_ext(ExprExt {
             min_offset: Some(30),
             max_offset: Some(120),
@@ -293,8 +304,8 @@ fn tail_castle_dense_overlapping_prefixes_and_top_level_alt() {
 #[test]
 fn snort_pcre_archetypes_zero_outfixes_and_shift_limex() {
     use dredge::common::{BytecodeBuilder, ModeTag, ReportManager, host_platform};
-    use dredge::nfa::{AUTO_LIMEX, compile_automaton_with_limit, exec_automaton_block};
     use dredge::nfa::limex::LazyDfaCache;
+    use dredge::nfa::{AUTO_LIMEX, compile_automaton_with_limit, exec_automaton_block};
     use dredge::rose::compile_rose;
 
     let patterns = [
@@ -303,26 +314,14 @@ fn snort_pcre_archetypes_zero_outfixes_and_shift_limex() {
             "^Host:\\s*[^\\r\\n]{4,40}",
             PatternFlags::MULTILINE | PatternFlags::CASELESS,
         ),
-        Pattern::regex(
-            2,
-            "\\.php\\?j=1&k=[0-9](i=[0-9])?$",
-            PatternFlags::empty(),
-        ),
+        Pattern::regex(2, "\\.php\\?j=1&k=[0-9](i=[0-9])?$", PatternFlags::empty()),
         Pattern::regex(
             3,
             "wp-content/uploads/fgallery/.+\\.php(\\?|$)",
             PatternFlags::CASELESS,
         ),
-        Pattern::regex(
-            4,
-            "[^\\x3e]{0,300}/URI \\(data",
-            PatternFlags::empty(),
-        ),
-        Pattern::regex(
-            5,
-            "[^\\x3a\\s]{20}\\sPRIVMSG",
-            PatternFlags::empty(),
-        ),
+        Pattern::regex(4, "[^\\x3e]{0,300}/URI \\(data", PatternFlags::empty()),
+        Pattern::regex(5, "[^\\x3a\\s]{20}\\sPRIVMSG", PatternFlags::empty()),
         Pattern::regex(
             6,
             "<[^>]*?style\\s*[>=].{1,80}margin\\s*:\\s*-[0-9]{4}",
@@ -343,11 +342,7 @@ fn snort_pcre_archetypes_zero_outfixes_and_shift_limex() {
             "<script[^>]*?language=vbs",
             PatternFlags::CASELESS | PatternFlags::DOTALL,
         ),
-        Pattern::regex(
-            10,
-            "http://[^\\r\\n]{8,14}",
-            PatternFlags::CASELESS,
-        ),
+        Pattern::regex(10, "http://[^\\r\\n]{8,14}", PatternFlags::CASELESS),
         Pattern::regex(
             11,
             "\\s*\\x28(\\x27[^\\x27]{64}|\\x27[^\\x27]*\\x27\\s*,\\s*\\x27[^\\x27]{64})",
@@ -391,9 +386,12 @@ fn snort_pcre_archetypes_zero_outfixes_and_shift_limex() {
         assert_eq!(actual, expected, "mismatch on payload index {p_idx}");
     }
 
-    let limex_parsed =
-        dredge_syntax::parse_regex_pattern(dredge::PatternId(99), "a[a-z0-9]{1,90}b", PatternFlags::empty())
-            .unwrap();
+    let limex_parsed = dredge_syntax::parse_regex_pattern(
+        dredge::PatternId(99),
+        "a[a-z0-9]{1,90}b",
+        PatternFlags::empty(),
+    )
+    .unwrap();
     let mut lrm = ReportManager::new();
     let lng = dredge::compile::build_pattern_graph(&limex_parsed, None, &mut lrm).unwrap();
     let mut lb = BytecodeBuilder::new(ModeTag::Block, host_platform());
@@ -404,10 +402,17 @@ fn snort_pcre_archetypes_zero_outfixes_and_shift_limex() {
     let mut cache = LazyDfaCache::default();
     let test_in = b"zz a0123456789abcdefb and a9b end";
     let mut limex_ends = Vec::new();
-    exec_automaton_block(&slab, auto, &mut cache, test_in, host_platform().simd_level, &mut |_r, end| {
-        limex_ends.push(end);
-        true
-    });
+    exec_automaton_block(
+        &slab,
+        auto,
+        &mut cache,
+        test_in,
+        host_platform().simd_level,
+        &mut |_r, end| {
+            limex_ends.push(end);
+            true
+        },
+    );
     assert_eq!(limex_ends, vec![16, 21, 29]);
 }
 
@@ -426,11 +431,7 @@ fn phase4_ere_boolean_lookarounds_subsumption_and_morphis_compact_mphf() {
         Pattern::ere(2, "[a-z]{4}&~test", PatternFlags::empty()),
         Pattern::regex(3, "(?<=id=)foo(?=bar)", PatternFlags::empty()),
         Pattern::regex(4, "(?<!_)token(?!_dev)", PatternFlags::empty()),
-        Pattern::regex(
-            5,
-            "login(?!_staging_[0-9]+)",
-            PatternFlags::SINGLEMATCH,
-        ),
+        Pattern::regex(5, "login(?!_staging_[0-9]+)", PatternFlags::SINGLEMATCH),
         // Standard PCRE without `EXTENDED_BOOL` still treats `&` and `~` as literals even with lookarounds:
         Pattern::regex(6, "a=1&~user(?=/)", PatternFlags::empty()),
     ];
@@ -464,18 +465,46 @@ fn phase4_ere_boolean_lookarounds_subsumption_and_morphis_compact_mphf() {
     // Fixed lookbehind + lookahead `(?<=id=)foo(?=bar)` reports exact match end of `foo` (to = 6)!
     let h_lnf = scan_ids_and_tos(b"id=foobar!", &mut scratch);
     assert!(h_lnf.contains(&(3, 6)));
-    assert!(!scan_ids_and_tos(b"xx=foobar!", &mut scratch).iter().any(|&(id, _)| id == 3));
-    assert!(!scan_ids_and_tos(b"id=foobaz!", &mut scratch).iter().any(|&(id, _)| id == 3));
+    assert!(
+        !scan_ids_and_tos(b"xx=foobar!", &mut scratch)
+            .iter()
+            .any(|&(id, _)| id == 3)
+    );
+    assert!(
+        !scan_ids_and_tos(b"id=foobaz!", &mut scratch)
+            .iter()
+            .any(|&(id, _)| id == 3)
+    );
 
     // Negative lookbehind + negative lookahead `(?<!_)token(?!_dev)`:
-    assert!(scan_ids_and_tos(b"my-token_prod", &mut scratch).iter().any(|&(id, _)| id == 4));
-    assert!(!scan_ids_and_tos(b"my_token_prod", &mut scratch).iter().any(|&(id, _)| id == 4));
+    assert!(
+        scan_ids_and_tos(b"my-token_prod", &mut scratch)
+            .iter()
+            .any(|&(id, _)| id == 4)
+    );
+    assert!(
+        !scan_ids_and_tos(b"my_token_prod", &mut scratch)
+            .iter()
+            .any(|&(id, _)| id == 4)
+    );
     assert!(scan_ids_and_tos(b"!token_prod", &mut scratch).contains(&(4, 6)));
-    assert!(!scan_ids_and_tos(b"!token_dev", &mut scratch).iter().any(|&(id, _)| id == 4));
+    assert!(
+        !scan_ids_and_tos(b"!token_dev", &mut scratch)
+            .iter()
+            .any(|&(id, _)| id == 4)
+    );
 
     // Variable-length negative lookahead in Block `SINGLEMATCH`:
-    assert!(scan_ids_and_tos(b"auth: login_prod_42", &mut scratch).iter().any(|&(id, _)| id == 5));
-    assert!(!scan_ids_and_tos(b"auth: login_staging_42", &mut scratch).iter().any(|&(id, _)| id == 5));
+    assert!(
+        scan_ids_and_tos(b"auth: login_prod_42", &mut scratch)
+            .iter()
+            .any(|&(id, _)| id == 5)
+    );
+    assert!(
+        !scan_ids_and_tos(b"auth: login_staging_42", &mut scratch)
+            .iter()
+            .any(|&(id, _)| id == 5)
+    );
 
     // Literal `&` and `~` in non-`EXTENDED_BOOL` PCRE lookaround pattern:
     assert!(scan_ids_and_tos(b"x?a=1&~user/home", &mut scratch).contains(&(6, 11)));
@@ -576,4 +605,3 @@ fn phase4_ere_boolean_lookarounds_subsumption_and_morphis_compact_mphf() {
     assert_eq!(out_morph[0].id, PatternId(7));
     assert_eq!(out_morph[1].id, PatternId(299));
 }
-

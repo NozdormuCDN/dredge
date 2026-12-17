@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
-use indexmap::IndexSet;
 use dredge_syntax::{ExprExt, PatternFlags, PatternId, SomMode};
+use indexmap::IndexSet;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable)]
@@ -169,7 +169,9 @@ impl ReportManager {
     }
 
     pub fn get(&self, id: ReportId) -> &Report {
-        self.reports.get_index(id.0 as usize).expect("invalid ReportId")
+        self.reports
+            .get_index(id.0 as usize)
+            .expect("invalid ReportId")
     }
 
     pub fn len(&self) -> usize {

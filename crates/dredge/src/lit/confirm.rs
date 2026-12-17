@@ -1,9 +1,7 @@
 use crate::common::{
     AlignedSlab, BytecodeBuilder, MmBitLayout, MmBitView, Offset, ReportId, SliceOffset,
 };
-use crate::lit::morphis::{
-    MorphisMeta, MorphisView, build_morphis_u64, write_morphis_meta,
-};
+use crate::lit::morphis::{MorphisMeta, MorphisView, build_morphis_u64, write_morphis_meta};
 use crate::lit::ptrhash::{
     BUCKET_FN_LINEAR, PtrHashMeta, PtrHashView, build_ptrhash_u64, ptr_hash_u64, ptr_tag_u8,
     write_ptrhash_meta,
@@ -655,7 +653,9 @@ pub fn compile_confirm(
         let full_len = first.bytes.len();
         assert!(full_len <= ENTRY_LEN_MASK as usize);
         let prefix_off = if full_len > 8 {
-            builder.push_slice(&first.bytes[..full_len - 8]).raw_offset()
+            builder
+                .push_slice(&first.bytes[..full_len - 8])
+                .raw_offset()
         } else {
             0u32
         };
@@ -663,8 +663,7 @@ pub fn compile_confirm(
         for item in &group {
             union_groups |= item.groups;
         }
-        let mut len_and_flags =
-            (full_len as u32) | if eff_ci { ENTRY_CASELESS_BIT } else { 0 };
+        let mut len_and_flags = (full_len as u32) | if eff_ci { ENTRY_CASELESS_BIT } else { 0 };
         let (report_or_target, ekey_or_tcount) = if group.len() == 1 {
             (first.report_id.0, first.ekey)
         } else {
@@ -844,7 +843,8 @@ pub fn compile_confirm(
             }
             let start = flat_slots.len();
             direct_idx[b] = (start + 1) as u16;
-            let chain_len = u16::try_from(list.len() - 1).expect("direct confirm chain exceeds u16");
+            let chain_len =
+                u16::try_from(list.len() - 1).expect("direct confirm chain exceeds u16");
             list[0].chain_len = chain_len;
             flat_slots.extend(list);
         }

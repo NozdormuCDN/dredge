@@ -335,7 +335,11 @@ macro_rules! impl_exec_sheng16_x86 {
             if (state & SHENG16_ACCEL_FLAG) != 0 && len >= 16 {
                 let raw_s = (state & SHENG16_STATE_MASK) as usize;
                 let new_pos = accels[raw_s].accelerate(buf, 0, level);
-                min_accel_offset = if new_pos < 4 { new_pos + 32 } else { new_pos + 4 };
+                min_accel_offset = if new_pos < 4 {
+                    new_pos + 32
+                } else {
+                    new_pos + 4
+                };
                 pos = new_pos;
                 if pos >= len {
                     let ok = !is_eod || fire_eod_list(sr_table, pool, raw_s, len, on_report);
@@ -497,7 +501,9 @@ where
     {
         if level >= SimdLevel::Avx2 {
             return unsafe {
-                exec_sheng16_avx2(hdr, accels, sr_table, pool, state, buf, is_eod, level, on_report)
+                exec_sheng16_avx2(
+                    hdr, accels, sr_table, pool, state, buf, is_eod, level, on_report,
+                )
             };
         }
         if level >= SimdLevel::Sse42 {
@@ -574,7 +580,11 @@ where
     if (state & SHENG64_SPECIAL_FLAG) != 0 && len >= 16 {
         let raw_s = (state & SHENG64_STATE_MASK) as usize;
         let new_pos = accels[raw_s].accelerate(buf, 0, level);
-        min_accel_offset = if new_pos < 4 { new_pos + 32 } else { new_pos + 4 };
+        min_accel_offset = if new_pos < 4 {
+            new_pos + 32
+        } else {
+            new_pos + 4
+        };
         pos = new_pos;
         if pos >= len {
             let ok = !is_eod || fire_eod_list(sr_table, pool, raw_s, len, on_report);

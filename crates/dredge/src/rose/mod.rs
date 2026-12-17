@@ -24,22 +24,22 @@ use crate::nfa::mcclellan::determinize_ng;
 use crate::nfa::{AutomatonHeader, compile_automaton, compile_automaton_with_limit};
 use crate::som::{SomAutomatonHeader, compile_som_automaton};
 use bytemuck::{Pod, Zeroable};
+pub(crate) use decompose::is_pure_unanchored_exact_literals;
 use decompose::{
     SuffixExtracted, expand_small_hir_alternations, flatten_top_alternation,
     normalize_hir_for_rose, pack_anchored_dfas, pack_outfix_dfas, score_lit_set,
     try_extract_anchored_char_run, try_extract_leftfix_trigger, try_extract_leftfix_trigger_ex,
     try_extract_lit_suffix, try_extract_lookaround_lit, try_extract_lookaround_lit_ex,
 };
-pub(crate) use decompose::is_pure_unanchored_exact_literals;
-use indexmap::IndexMap;
-pub use runtime::{ActiveSuffix, init_rose_state};
-pub(crate) use runtime::{RawChunkHit, exec_rose_chunk};
-use rustc_hash::FxHashMap;
 use dredge_simd::TruffleMask;
 use dredge_syntax::{
     ExprExt, Expression, LogicalOp, ParsedRegex, Pattern, PatternFlags, PatternId, SomMode,
     parse_logical_combination, parse_regex_pattern,
 };
+use indexmap::IndexMap;
+pub use runtime::{ActiveSuffix, init_rose_state};
+pub(crate) use runtime::{RawChunkHit, exec_rose_chunk};
+use rustc_hash::FxHashMap;
 
 pub const ROLE_LOOKAROUND_REPORT: u8 = 1;
 pub const ROLE_SUFFIX_TRIGGER: u8 = 2;
@@ -319,7 +319,9 @@ fn simplify_logical_ast(
 ) -> LogicalOp {
     match op {
         LogicalOp::Term(pid) => LogicalOp::Term(pid),
-        LogicalOp::Not(inner) => LogicalOp::Not(Box::new(simplify_logical_ast(*inner, arena, reg_map))),
+        LogicalOp::Not(inner) => {
+            LogicalOp::Not(Box::new(simplify_logical_ast(*inner, arena, reg_map)))
+        }
         LogicalOp::Or(items) => {
             let mut simplified: Vec<LogicalOp> = items
                 .into_iter()
@@ -463,8 +465,9 @@ fn compile_eba_pattern_to_raws(
     let minus_one_rep = rm.register_adjusted(base_rep, -1);
     let single_match = pat.flags.contains(PatternFlags::SINGLEMATCH);
     let no_ext = pat.ext.is_none_or(|e| e.is_empty());
-    let is_boolean_block =
-        mode == ModeTag::Block && (single_match || pat.flags.contains(PatternFlags::QUIET)) && no_ext;
+    let is_boolean_block = mode == ModeTag::Block
+        && (single_match || pat.flags.contains(PatternFlags::QUIET))
+        && no_ext;
 
     let mut compiled_dfas: Vec<(crate::nfa::mcclellan::RawDfa, bool)> = Vec::new();
 
@@ -545,12 +548,7 @@ fn compile_eba_pattern_to_raws(
                     let adj_rep = rm.register_adjusted(base_rep, -(k as i32));
                     let adj_m1 = rm.register_adjusted(base_rep, -(k as i32) - 1);
                     let raw = compile_eba_raw_dfa_with_reports(
-                        &mut arena,
-                        full_reg,
-                        adj_rep,
-                        adj_m1,
-                        false,
-                        4096,
+                        &mut arena, full_reg, adj_rep, adj_m1, false, 4096,
                     )
                     .map_err(|e| map_eba_error(pat.id, e))?;
                     compiled_dfas.push((raw, false));
@@ -587,12 +585,7 @@ fn compile_eba_pattern_to_raws(
                         let adj_rep = rm.register_adjusted(base_rep, -(d as i32));
                         let adj_m1 = rm.register_adjusted(base_rep, -(d as i32) - 1);
                         let raw = compile_eba_raw_dfa_with_reports(
-                            &mut arena,
-                            branch_reg,
-                            adj_rep,
-                            adj_m1,
-                            false,
-                            4096,
+                            &mut arena, branch_reg, adj_rep, adj_m1, false, 4096,
                         )
                         .map_err(|e| map_eba_error(pat.id, e))?;
                         compiled_dfas.push((raw, d == 0));
@@ -775,9 +768,7 @@ fn batch_merge_suffixes(
             Some(ngs.pop().unwrap())
         } else {
             let mut m = merge_graphs(ngs);
-            m.vertices[NG_START_DS]
-                .succs
-                .retain(|&v| v == NG_START_DS);
+            m.vertices[NG_START_DS].succs.retain(|&v| v == NG_START_DS);
             ngs.clear();
             Some(m)
         };
@@ -806,9 +797,7 @@ fn batch_merge_suffixes(
             let mut trial = cur_ngs.clone();
             trial.push(sg.clone());
             let mut m = merge_graphs(&trial);
-            m.vertices[NG_START_DS]
-                .succs
-                .retain(|&v| v == NG_START_DS);
+            m.vertices[NG_START_DS].succs.retain(|&v| v == NG_START_DS);
             if determinize_ng(&m, 1024).is_some() {
                 cur_acc.extend_from_slice(&suf_item.init_accept);
                 cur_eod.extend_from_slice(&suf_item.init_eod);
@@ -856,7 +845,10 @@ pub fn compile_rose(
         IndexMap::new();
     let mut grouped_lookarounds: IndexMap<
         (Vec<([u64; 4], u32, u8)>, bool, Vec<Vec<u8>>),
-        (Vec<LookaroundCheck>, Vec<(Option<SuffixExtracted>, ReportId)>),
+        (
+            Vec<LookaroundCheck>,
+            Vec<(Option<SuffixExtracted>, ReportId)>,
+        ),
     > = IndexMap::new();
     let mut grouped_leftfixes: IndexMap<
         (u32, u32, bool, Vec<Vec<u8>>),
@@ -881,7 +873,8 @@ pub fn compile_rose(
     let mut defined_pattern_ids: FxHashMap<PatternId, bool> = FxHashMap::default();
 
     let has_any_logical = patterns.iter().any(|p| {
-        p.flags.contains(PatternFlags::COMBINATION) || matches!(p.expression, Expression::Logical(_))
+        p.flags.contains(PatternFlags::COMBINATION)
+            || matches!(p.expression, Expression::Logical(_))
     });
     let mut live_logical_refs: rustc_hash::FxHashSet<PatternId> = rustc_hash::FxHashSet::default();
     if has_any_logical {
@@ -1104,7 +1097,9 @@ pub fn compile_rose(
 
             let mut try_emit_one = |sub_parsed: &ParsedRegex, rm_ref: &mut ReportManager| -> bool {
                 if !sub_parsed.effective_flags.contains(PatternFlags::UCP)
-                    && sub_parsed.effective_flags.contains(PatternFlags::SINGLEMATCH)
+                    && sub_parsed
+                        .effective_flags
+                        .contains(PatternFlags::SINGLEMATCH)
                     && !sub_parsed.effective_flags.contains(PatternFlags::QUIET)
                     && pat.ext.is_none_or(|e| e.min_length.unwrap_or(0) <= 1)
                     && let Some(reach) = extract_single_byte_reach(&sub_parsed.hir)
@@ -1167,7 +1162,11 @@ pub fn compile_rose(
                             ));
                         }
                     } else {
-                        let lit_ekey = if exact_lits.len() == 1 { ekey } else { u32::MAX };
+                        let lit_ekey = if exact_lits.len() == 1 {
+                            ekey
+                        } else {
+                            u32::MAX
+                        };
                         for lit_bytes in exact_lits {
                             history_required =
                                 history_required.max(lit_bytes.len().saturating_sub(1) as u32);
@@ -1186,7 +1185,8 @@ pub fn compile_rose(
 
                 if mode == ModeTag::Block
                     && !sub_parsed.effective_flags.contains(PatternFlags::UCP)
-                    && let Some((reach, min_l, max_l)) = try_extract_anchored_char_run(&sub_parsed.hir)
+                    && let Some((reach, min_l, max_l)) =
+                        try_extract_anchored_char_run(&sub_parsed.hir)
                 {
                     let ext_rep =
                         rm_ref.register_external(pat.id, sub_parsed.effective_flags, pat.ext, som);
@@ -1313,9 +1313,13 @@ pub fn compile_rose(
                 }
 
                 let allow_short_anchor = mode == ModeTag::Block && patterns.len() <= 4;
-                if let Some(la) =
-                    try_extract_lookaround_lit_ex(sub_parsed, pat.ext, mode, allow_short_anchor, rm_ref)
-                {
+                if let Some(la) = try_extract_lookaround_lit_ex(
+                    sub_parsed,
+                    pat.ext,
+                    mode,
+                    allow_short_anchor,
+                    rm_ref,
+                ) {
                     let canon_lits = canonicalize_lits(&la.trigger_lits, la.caseless);
                     if let Some(contig) = la.contiguous {
                         let (aux_suf, ext_rep) = if let Some(suf) = la.suffix {
@@ -1372,11 +1376,8 @@ pub fn compile_rose(
                         let max_rel_back =
                             la.checks.iter().map(|c| c.back_offset).max().unwrap_or(0);
                         if mode != ModeTag::Block {
-                            let max_lit_l = canon_lits
-                                .iter()
-                                .map(|b| b.len() as u32)
-                                .max()
-                                .unwrap_or(0);
+                            let max_lit_l =
+                                canon_lits.iter().map(|b| b.len() as u32).max().unwrap_or(0);
                             if max_rel_back > 0 {
                                 history_required =
                                     history_required.max(max_lit_l + max_rel_back - 1);
@@ -1439,8 +1440,8 @@ pub fn compile_rose(
                     let canon_lits = canonicalize_lits(&lf_ext.trigger_lits, lf_ext.caseless);
                     if mode != ModeTag::Block && lf_ext.max_window != u32::MAX {
                         for lit_bytes in &canon_lits {
-                            history_required = history_required
-                                .max(lf_ext.max_window + (lit_bytes.len() as u32));
+                            history_required =
+                                history_required.max(lf_ext.max_window + (lit_bytes.len() as u32));
                         }
                     }
                     let ext_rep = if lf_ext.suffix.is_none() {
@@ -1572,8 +1573,7 @@ pub fn compile_rose(
                             effective_flags: parsed.effective_flags,
                             extracted: Default::default(),
                         };
-                        rem_parsed.extracted.literals_caseless =
-                            parsed.extracted.literals_caseless;
+                        rem_parsed.extracted.literals_caseless = parsed.extracted.literals_caseless;
                         residual_parsed_opt = Some(rem_parsed);
                     }
                 } else if let Some(top_branches) = flatten_top_alternation(&norm_parsed.hir, 128) {

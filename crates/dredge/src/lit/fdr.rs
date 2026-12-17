@@ -32,23 +32,74 @@ pub struct FdrHeader {
 }
 
 static ZONE_OR_MASK: [[u8; 16]; 17] = [
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00],
-    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0x00,
+    ],
+    [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff,
+    ],
 ];
 
 const FDR_CASE_FOLD_U64: u64 = 0xDFDF_DFDF_DFDF_DFDF;
@@ -84,9 +135,7 @@ fn fdr_trigram_fold64(w: u64) -> u64 {
 
 #[inline(always)]
 fn fdr_trigram_index(b0: u8, b1: u8, b2: u8, dmask: u32) -> usize {
-    let t24 = ((b0 & 0xDF) as u32)
-        | (((b1 & 0xDF) as u32) << 8)
-        | (((b2 & 0xDF) as u32) << 16);
+    let t24 = ((b0 & 0xDF) as u32) | (((b1 & 0xDF) as u32) << 8) | (((b2 & 0xDF) as u32) << 16);
     ((t24 ^ (t24 >> 2) ^ (t24 >> 6) ^ (t24 >> 10)) & dmask) as usize
 }
 
@@ -163,12 +212,7 @@ fn dp_partition_clusters(
         for i in 0..=(m - b) {
             let mut best = f64::INFINITY;
             let mut best_j = i + 1;
-            for (j, dp_j) in dp
-                .iter()
-                .enumerate()
-                .take((m - (b - 1)) + 1)
-                .skip(i + 1)
-            {
+            for (j, dp_j) in dp.iter().enumerate().take((m - (b - 1)) + 1).skip(i + 1) {
                 let rem = dp_j[b - 1];
                 if rem.is_infinite() {
                     continue;
@@ -254,8 +298,7 @@ pub(crate) fn build_clusters_and_partition(
         all.extend(down_clusters);
         dp_partition_clusters(all, 0, 8, &mut out_buckets, &mut out_mins)
     } else if root_clusters.len() + down_clusters.len() <= 8 {
-        let used_r =
-            dp_partition_clusters(root_clusters, 0, 8, &mut out_buckets, &mut out_mins);
+        let used_r = dp_partition_clusters(root_clusters, 0, 8, &mut out_buckets, &mut out_mins);
         let used_d = dp_partition_clusters(
             down_clusters,
             used_r,
@@ -268,13 +311,8 @@ pub(crate) fn build_clusters_and_partition(
         let r_cnt = root_clusters.len();
         let total = r_cnt + down_clusters.len();
         let r_buckets = ((r_cnt * 8 + total / 2) / total).clamp(2, 6);
-        let used_r = dp_partition_clusters(
-            root_clusters,
-            0,
-            r_buckets,
-            &mut out_buckets,
-            &mut out_mins,
-        );
+        let used_r =
+            dp_partition_clusters(root_clusters, 0, r_buckets, &mut out_buckets, &mut out_mins);
         let used_d = dp_partition_clusters(
             down_clusters,
             used_r,
@@ -308,10 +346,7 @@ pub(crate) fn build_clusters_and_partition(
     )
 }
 
-pub fn compile_fdr(
-    builder: &mut BytecodeBuilder,
-    literals: Vec<LiteralDef>,
-) -> Offset<FdrHeader> {
+pub fn compile_fdr(builder: &mut BytecodeBuilder, literals: Vec<LiteralDef>) -> Offset<FdrHeader> {
     let all_groups_unit = literals.iter().all(|l| l.groups == 1);
     if literals.len() >= 400 {
         let mut short_keys = IndexSet::new();
@@ -1376,10 +1411,25 @@ where
 
 #[derive(Clone, Copy)]
 enum ZoneKind {
-    Short { z_start: usize, shift: usize, real_base: isize },
-    Start { z_start: usize, real_base: isize },
-    Main { main_start: usize, main_end: usize },
-    End { z_start: usize, z_end: usize, shift: usize, real_base: isize },
+    Short {
+        z_start: usize,
+        shift: usize,
+        real_base: isize,
+    },
+    Start {
+        z_start: usize,
+        real_base: isize,
+    },
+    Main {
+        main_start: usize,
+        main_end: usize,
+    },
+    End {
+        z_start: usize,
+        z_end: usize,
+        shift: usize,
+        real_base: isize,
+    },
 }
 
 fn prepare_zones(
@@ -1390,13 +1440,15 @@ fn prepare_zones(
     zbuf_end: &mut [u8; 64],
 ) -> ([ZoneKind; 3], usize, u16, [u8; 4]) {
     let rem_total = buf.len() - start_offset;
-    let mut zones = [ZoneKind::Main { main_start: 0, main_end: 0 }; 3];
+    let mut zones = [ZoneKind::Main {
+        main_start: 0,
+        main_end: 0,
+    }; 3];
 
     if rem_total <= 16 {
         let hist_take = history.len().min(16);
         if hist_take > 0 {
-            zbuf_start[24 - hist_take..24]
-                .copy_from_slice(&history[history.len() - hist_take..]);
+            zbuf_start[24 - hist_take..24].copy_from_slice(&history[history.len() - hist_take..]);
         }
         let copy_len = buf.len().min(24);
         let src_start = buf.len() - copy_len;
@@ -1650,8 +1702,9 @@ where
                                 let safe_limit = (off + safe_margin).min(main_end);
                                 while off + 16 <= safe_limit {
                                     let it_ptr = unsafe { base_ptr.add(off) };
-                                    let (c0, c8) =
-                                        step_16_u128(it_ptr, stride, hash_mode, dmask, ft_ptr, &mut state);
+                                    let (c0, c8) = step_16_u128(
+                                        it_ptr, stride, hash_mode, dmask, ft_ptr, &mut state,
+                                    );
                                     let m0 = c0 & *active_x8;
                                     if m0 != 0
                                         && !drain_zone_conf(
@@ -1715,7 +1768,8 @@ where
                     }
 
                     let it_ptr = unsafe { base_ptr.add(off) };
-                    let (c0, c8) = step_16_u128(it_ptr, stride, hash_mode, dmask, ft_ptr, &mut state);
+                    let (c0, c8) =
+                        step_16_u128(it_ptr, stride, hash_mode, dmask, ft_ptr, &mut state);
                     let m0 = c0 & *active_x8;
                     if m0 != 0
                         && !drain_zone_conf(
@@ -1775,7 +1829,8 @@ where
                 let mut r_base = real_base;
                 while z_off + 16 <= z_end {
                     let z_ptr = unsafe { zbuf_end.as_ptr().add(z_off) };
-                    let (c0, c8) = step_16_u128(z_ptr, stride, hash_mode, dmask, ft_ptr, &mut state);
+                    let (c0, c8) =
+                        step_16_u128(z_ptr, stride, hash_mode, dmask, ft_ptr, &mut state);
                     let m0 = c0 & *active_x8;
                     if m0 != 0
                         && !drain_zone_conf(
@@ -1901,7 +1956,9 @@ macro_rules! impl_exec_fdr_x86 {
                         };
                         state = _mm_or_si128(unsafe { shift_left_m128_var(state, shift) }, zmask);
                         let z_ptr = unsafe { zbuf_start.as_ptr().add(z_start) };
-                        let (c0, c8) = unsafe { $step_fn::<STRIDE, TRIGRAM>(z_ptr, dmask, ft_ptr, &mut state) };
+                        let (c0, c8) = unsafe {
+                            $step_fn::<STRIDE, TRIGRAM>(z_ptr, dmask, ft_ptr, &mut state)
+                        };
                         let m0 = c0 & *active_x8;
                         if m0 != 0
                             && !drain_zone_conf(
@@ -1949,7 +2006,9 @@ macro_rules! impl_exec_fdr_x86 {
                     }
                     ZoneKind::Start { z_start, real_base } => {
                         let z_ptr = unsafe { zbuf_start.as_ptr().add(z_start) };
-                        let (c0, c8) = unsafe { $step_fn::<STRIDE, TRIGRAM>(z_ptr, dmask, ft_ptr, &mut state) };
+                        let (c0, c8) = unsafe {
+                            $step_fn::<STRIDE, TRIGRAM>(z_ptr, dmask, ft_ptr, &mut state)
+                        };
                         let m0 = c0 & *active_x8;
                         if m0 != 0
                             && !drain_zone_conf(
@@ -2013,7 +2072,9 @@ macro_rules! impl_exec_fdr_x86 {
                                         while off + 16 <= safe_limit {
                                             let it_ptr = unsafe { base_ptr.add(off) };
                                             let (c0, c8) = unsafe {
-                                                $step_fn::<STRIDE, TRIGRAM>(it_ptr, dmask, ft_ptr, &mut state)
+                                                $step_fn::<STRIDE, TRIGRAM>(
+                                                    it_ptr, dmask, ft_ptr, &mut state,
+                                                )
                                             };
                                             let m0 = c0 & *active_x8;
                                             if m0 != 0
@@ -2190,16 +2251,14 @@ macro_rules! impl_exec_fdr_x86 {
 
                             if off + 80 <= main_end {
                                 unsafe {
-                                    _mm_prefetch(
-                                        base_ptr.add(off + 64) as *const i8,
-                                        _MM_HINT_T0,
-                                    );
+                                    _mm_prefetch(base_ptr.add(off + 64) as *const i8, _MM_HINT_T0);
                                 }
                             }
 
                             let it_ptr = unsafe { base_ptr.add(off) };
-                            let (c0, c8) =
-                                unsafe { $step_fn::<STRIDE, TRIGRAM>(it_ptr, dmask, ft_ptr, &mut state) };
+                            let (c0, c8) = unsafe {
+                                $step_fn::<STRIDE, TRIGRAM>(it_ptr, dmask, ft_ptr, &mut state)
+                            };
                             let m0 = c0 & *active_x8;
                             if m0 != 0
                                 && !drain_zone_conf(
@@ -2261,8 +2320,9 @@ macro_rules! impl_exec_fdr_x86 {
                         let mut r_base = real_base;
                         while z_off + 16 <= z_end {
                             let z_ptr = unsafe { zbuf_end.as_ptr().add(z_off) };
-                            let (c0, c8) =
-                                unsafe { $step_fn::<STRIDE, TRIGRAM>(z_ptr, dmask, ft_ptr, &mut state) };
+                            let (c0, c8) = unsafe {
+                                $step_fn::<STRIDE, TRIGRAM>(z_ptr, dmask, ft_ptr, &mut state)
+                            };
                             let m0 = c0 & *active_x8;
                             if m0 != 0
                                 && !drain_zone_conf(

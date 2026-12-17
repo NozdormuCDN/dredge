@@ -1,6 +1,6 @@
 mod stream;
-pub use stream::Stream;
 use stream::STREAM_INLINE_LBR_CAP;
+pub use stream::Stream;
 
 use crate::common::{
     AlignedSlab, AutomatonBackend, BytecodeBuilder, CompileError, DatabaseError, LiteralBackend,
@@ -15,19 +15,17 @@ use crate::lit::{
 };
 use crate::nfa::lbr::LbrGapState;
 use crate::nfa::limex::LazyDfaCache;
-use crate::nfa::{
-    AutomatonHeader, exec_automaton_block,
-};
+use crate::nfa::{AutomatonHeader, exec_automaton_block};
 use crate::rose::{
     ActiveSuffix, RawChunkHit, RoseHeader, compile_rose, exec_rose_chunk,
     is_pure_unanchored_exact_literals, runtime::init_rose_state_ex,
 };
 use bytemuck::{Pod, Zeroable};
-use std::marker::PhantomData;
 use dredge_syntax::{
     Expression, Pattern, PatternFlags, PatternId, SomHorizon, SomMode, parse_regex_pattern,
     validate_flags,
 };
+use std::marker::PhantomData;
 
 mod sealed {
     pub trait Sealed {}
@@ -583,7 +581,15 @@ impl Database<Block> {
             let mut sep_hits = smallvec::SmallVec::<[(usize, ReportId); 16]>::new();
             if !pure_hdr.sep.is_null() {
                 let sep_hdr = self.slab.get_pod(pure_hdr.sep).unwrap();
-                collect_sep_hits(&self.slab, sep_hdr, 0, data, None, self.simd_level, &mut sep_hits);
+                collect_sep_hits(
+                    &self.slab,
+                    sep_hdr,
+                    0,
+                    data,
+                    None,
+                    self.simd_level,
+                    &mut sep_hits,
+                );
             }
             let mut sep_cursor = 0usize;
             let mut exhausted_set_count = 0u32;
@@ -873,15 +879,11 @@ impl Compiler {
         }
 
         for pat in patterns {
-            validate_flags(pat.flags).map_err(|source| CompileError::InvalidPattern {
-                id: pat.id,
-                source,
-            })?;
+            validate_flags(pat.flags)
+                .map_err(|source| CompileError::InvalidPattern { id: pat.id, source })?;
             if let Some(ext) = pat.ext {
-                ext.validate().map_err(|source| CompileError::InvalidPattern {
-                    id: pat.id,
-                    source,
-                })?;
+                ext.validate()
+                    .map_err(|source| CompileError::InvalidPattern { id: pat.id, source })?;
             }
         }
 
@@ -1116,7 +1118,8 @@ impl Compiler {
                         for bytes in exact_lits {
                             if bytes.len() == 1 {
                                 if is_ci {
-                                    sep_reach |= crate::common::CharReach::from_byte_caseless(bytes[0]);
+                                    sep_reach |=
+                                        crate::common::CharReach::from_byte_caseless(bytes[0]);
                                 } else {
                                     sep_reach.set(bytes[0]);
                                 }
@@ -1234,13 +1237,12 @@ impl Compiler {
                 }
                 Expression::Literal(bytes) => {
                     let escaped = escape_bytes_to_regex(bytes);
-                    let parsed =
-                        parse_regex_pattern(pat.id, &escaped, pat.flags).map_err(|e| {
-                            CompileError::Syntax {
-                                id: pat.id,
-                                message: e.to_string(),
-                            }
-                        })?;
+                    let parsed = parse_regex_pattern(pat.id, &escaped, pat.flags).map_err(|e| {
+                        CompileError::Syntax {
+                            id: pat.id,
+                            message: e.to_string(),
+                        }
+                    })?;
                     let g = build_pattern_graph(&parsed, pat.ext, &mut rm)?;
                     graphs.push(g);
                 }

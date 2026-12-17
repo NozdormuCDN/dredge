@@ -1,10 +1,10 @@
 mod support;
 
-use proptest::prelude::*;
 use dredge::{
     Compiler, Database, MatchEvent, Pattern, PatternFlags, SOM_PAST_HORIZON, ScanControl,
     SomHorizon, Streaming, Vectored,
 };
+use proptest::prelude::*;
 
 #[test]
 fn streaming_and_vectored_som_differential_with_compression() {
@@ -14,7 +14,11 @@ fn streaming_and_vectored_som_differential_with_compression() {
             "alpha_[0-9]{2,5}_omega",
             PatternFlags::SOM_LEFTMOST | PatternFlags::CASELESS,
         ),
-        Pattern::regex(2, "^line_[a-z]+", PatternFlags::MULTILINE | PatternFlags::SOM_LEFTMOST),
+        Pattern::regex(
+            2,
+            "^line_[a-z]+",
+            PatternFlags::MULTILINE | PatternFlags::SOM_LEFTMOST,
+        ),
         Pattern::regex(3, "\\btok_[0-9]{3}\\b", PatternFlags::SOM_LEFTMOST),
         Pattern::regex(4, "END_MARK$", PatternFlags::empty()),
         Pattern::regex(5, "sub_a", PatternFlags::QUIET),
@@ -29,7 +33,19 @@ fn streaming_and_vectored_som_differential_with_compression() {
     full.extend_from_slice(&[b'y'; 120]);
     full.extend_from_slice(b"_DONE and sub_b trailing END_MARK\n");
 
-    let splits = [0usize, 7, 15, 29, 36, 52, 61, 130, 195, full.len() - 4, full.len()];
+    let splits = [
+        0usize,
+        7,
+        15,
+        29,
+        36,
+        52,
+        61,
+        130,
+        195,
+        full.len() - 4,
+        full.len(),
+    ];
     let mut chunks: Vec<&[u8]> = Vec::new();
     for w in splits.windows(2) {
         chunks.push(&full[w[0]..w[1]]);
@@ -84,11 +100,7 @@ fn streaming_and_vectored_som_differential_with_compression() {
     vec_hits.sort_by_key(|e| (e.to, e.id.0, e.from));
     assert_eq!(vec_hits, stream_hits);
 
-    let vec_non_som: Vec<MatchEvent> = vec_hits
-        .iter()
-        .copied()
-        .filter(|e| e.id.0 >= 4)
-        .collect();
+    let vec_non_som: Vec<MatchEvent> = vec_hits.iter().copied().filter(|e| e.id.0 >= 4).collect();
     expected_vec.sort_by_key(|e| (e.to, e.id.0, e.from));
     assert_eq!(vec_non_som, expected_vec);
 }
@@ -228,11 +240,7 @@ fn compact_stream_state_nested_alternations_and_long_chains() {
                 .to_string(),
             PatternFlags::DOTALL,
         ),
-        (
-            4u32,
-            "bar.*foobar".to_string(),
-            PatternFlags::DOTALL,
-        ),
+        (4u32, "bar.*foobar".to_string(), PatternFlags::DOTALL),
         (
             5u32,
             "loofas.+stuffer[^\\n]*interparty[^\\n]*godwit".to_string(),
@@ -323,4 +331,3 @@ fn compact_stream_state_nested_alternations_and_long_chains() {
         assert_eq!(stream_hits, block_hits, "mismatch for chunk step={step}");
     }
 }
-

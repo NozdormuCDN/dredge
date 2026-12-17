@@ -1,0 +1,5 @@
+item=Pear;qty=07;note=ripe;tag=blue;
+item=Pear;qty=07;note=;tag=blue;
+item=plum;qty=12;note=;tag=;
+item=PEAR;qty=07;note=ripe;tag=blue;
+done

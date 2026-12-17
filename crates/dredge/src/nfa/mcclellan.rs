@@ -1,6 +1,5 @@
 use crate::common::{
-    AlignedSlab, ByteClassMap, BytecodeBuilder, CharReach, Offset, ReportId, SimdLevel,
-    SliceOffset,
+    AlignedSlab, ByteClassMap, BytecodeBuilder, CharReach, Offset, ReportId, SimdLevel, SliceOffset,
 };
 use crate::compile::{NG_NUM_SPECIALS, NG_START, NG_START_DS, NgGraph};
 use crate::nfa::accel::AccelScheme;

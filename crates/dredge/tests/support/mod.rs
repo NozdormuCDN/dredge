@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+use dredge::{
+    Expression, MatchEvent, Pattern, PatternFlags, PatternId, SOM_PAST_HORIZON, SomHorizon,
+};
+use dredge_syntax::{LogicalOp, parse_logical_combination};
 use regex_automata::Input;
 use regex_automata::nfa::thompson::NFA;
 use regex_automata::nfa::thompson::pikevm::PikeVM;
@@ -8,10 +12,6 @@ use rustc_hash::FxHashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use dredge::{
-    Expression, MatchEvent, Pattern, PatternFlags, PatternId, SOM_PAST_HORIZON, SomHorizon,
-};
-use dredge_syntax::{LogicalOp, parse_logical_combination};
 
 fn hex_encode(bytes: &[u8]) -> String {
     if bytes.is_empty() {
@@ -87,21 +87,49 @@ fn invoke_vs_binary(
 
     {
         let stdin = child.stdin.as_mut().unwrap();
-        writeln!(stdin, "{mode} {horizon_str} {} {}", patterns.len(), chunks.len()).unwrap();
+        writeln!(
+            stdin,
+            "{mode} {horizon_str} {} {}",
+            patterns.len(),
+            chunks.len()
+        )
+        .unwrap();
         for pat in patterns {
             let mut vs_flags = 0u32;
             let f = pat.flags;
-            if f.contains(PatternFlags::CASELESS) { vs_flags |= 1; }
-            if f.contains(PatternFlags::DOTALL) { vs_flags |= 2; }
-            if f.contains(PatternFlags::MULTILINE) { vs_flags |= 4; }
-            if f.contains(PatternFlags::SINGLEMATCH) { vs_flags |= 8; }
-            if f.contains(PatternFlags::ALLOWEMPTY) { vs_flags |= 16; }
-            if f.contains(PatternFlags::UTF8) { vs_flags |= 32; }
-            if f.contains(PatternFlags::UCP) { vs_flags |= 64; }
-            if f.contains(PatternFlags::PREFILTER) { vs_flags |= 128; }
-            if f.contains(PatternFlags::SOM_LEFTMOST) { vs_flags |= 256; }
-            if f.contains(PatternFlags::COMBINATION) { vs_flags |= 512; }
-            if f.contains(PatternFlags::QUIET) { vs_flags |= 1024; }
+            if f.contains(PatternFlags::CASELESS) {
+                vs_flags |= 1;
+            }
+            if f.contains(PatternFlags::DOTALL) {
+                vs_flags |= 2;
+            }
+            if f.contains(PatternFlags::MULTILINE) {
+                vs_flags |= 4;
+            }
+            if f.contains(PatternFlags::SINGLEMATCH) {
+                vs_flags |= 8;
+            }
+            if f.contains(PatternFlags::ALLOWEMPTY) {
+                vs_flags |= 16;
+            }
+            if f.contains(PatternFlags::UTF8) {
+                vs_flags |= 32;
+            }
+            if f.contains(PatternFlags::UCP) {
+                vs_flags |= 64;
+            }
+            if f.contains(PatternFlags::PREFILTER) {
+                vs_flags |= 128;
+            }
+            if f.contains(PatternFlags::SOM_LEFTMOST) {
+                vs_flags |= 256;
+            }
+            if f.contains(PatternFlags::COMBINATION) {
+                vs_flags |= 512;
+            }
+            if f.contains(PatternFlags::QUIET) {
+                vs_flags |= 1024;
+            }
 
             let mut ext_flags = 0u64;
             let mut min_off = 0u64;
@@ -110,11 +138,26 @@ fn invoke_vs_binary(
             let mut edit_d = 0u32;
             let mut hamm_d = 0u32;
             if let Some(ext) = pat.ext {
-                if let Some(v) = ext.min_offset { ext_flags |= 1; min_off = v; }
-                if let Some(v) = ext.max_offset { ext_flags |= 2; max_off = v; }
-                if let Some(v) = ext.min_length { ext_flags |= 4; min_len = v; }
-                if let Some(v) = ext.edit_distance { ext_flags |= 8; edit_d = v; }
-                if let Some(v) = ext.hamming_distance { ext_flags |= 16; hamm_d = v; }
+                if let Some(v) = ext.min_offset {
+                    ext_flags |= 1;
+                    min_off = v;
+                }
+                if let Some(v) = ext.max_offset {
+                    ext_flags |= 2;
+                    max_off = v;
+                }
+                if let Some(v) = ext.min_length {
+                    ext_flags |= 4;
+                    min_len = v;
+                }
+                if let Some(v) = ext.edit_distance {
+                    ext_flags |= 8;
+                    edit_d = v;
+                }
+                if let Some(v) = ext.hamming_distance {
+                    ext_flags |= 16;
+                    hamm_d = v;
+                }
             }
 
             let expr_bytes: Vec<u8> = match pat.expression {
@@ -211,7 +254,9 @@ pub fn pure_rust_reference(
     let mut logical_defs: Vec<(usize, Pattern<'_>, LogicalOp, FxHashSet<PatternId>)> = Vec::new();
 
     for (idx, pat) in patterns.iter().enumerate() {
-        if pat.flags.contains(PatternFlags::COMBINATION) || matches!(pat.expression, Expression::Logical(_)) {
+        if pat.flags.contains(PatternFlags::COMBINATION)
+            || matches!(pat.expression, Expression::Logical(_))
+        {
             let s = match pat.expression {
                 Expression::Logical(s) | Expression::Regex(s) => s,
                 Expression::Literal(_) => unreachable!(),
@@ -227,19 +272,27 @@ pub fn pure_rust_reference(
         for (start, end) in hits {
             let to = end as u64;
             if let Some(ext) = pat.ext {
-                if let Some(min_o) = ext.min_offset && to < min_o {
+                if let Some(min_o) = ext.min_offset
+                    && to < min_o
+                {
                     continue;
                 }
-                if let Some(max_o) = ext.max_offset && to > max_o {
+                if let Some(max_o) = ext.max_offset
+                    && to > max_o
+                {
                     continue;
                 }
-                if let Some(min_l) = ext.min_length && ((end - start) as u64) < min_l {
+                if let Some(min_l) = ext.min_length
+                    && ((end - start) as u64) < min_l
+                {
                     continue;
                 }
             }
             let from = if pat.flags.contains(PatternFlags::SOM_LEFTMOST) {
                 let s64 = start as u64;
-                if let Some(hmax) = horizon_max && to.saturating_sub(s64) > hmax {
+                if let Some(hmax) = horizon_max
+                    && to.saturating_sub(s64) > hmax
+                {
                     SOM_PAST_HORIZON
                 } else {
                     s64
@@ -306,7 +359,9 @@ pub fn pure_rust_reference(
             if cpat.flags.contains(PatternFlags::SINGLEMATCH) && exhausted.contains(&cpat.id) {
                 continue;
             }
-            if delivered_at_offset.insert((eod_to, cpat.id, 0)) && !cpat.flags.contains(PatternFlags::QUIET) {
+            if delivered_at_offset.insert((eod_to, cpat.id, 0))
+                && !cpat.flags.contains(PatternFlags::QUIET)
+            {
                 out_events.push(MatchEvent {
                     id: cpat.id,
                     from: 0,
@@ -328,7 +383,9 @@ fn eval_single_pattern_pure(pat: &Pattern<'_>, data: &[u8]) -> Vec<(usize, usize
     let ci = flags.contains(PatternFlags::CASELESS);
 
     if let Expression::Literal(lit) = pat.expression
-        && pat.ext.is_none_or(|e| e.edit_distance.is_none() && e.hamming_distance.is_none())
+        && pat
+            .ext
+            .is_none_or(|e| e.edit_distance.is_none() && e.hamming_distance.is_none())
     {
         let mut res = Vec::new();
         let n = lit.len();
@@ -337,7 +394,11 @@ fn eval_single_pattern_pure(pat: &Pattern<'_>, data: &[u8]) -> Vec<(usize, usize
         }
         for end in n..=data.len() {
             let slice = &data[end - n..end];
-            if if ci { slice.eq_ignore_ascii_case(lit) } else { slice == lit } {
+            if if ci {
+                slice.eq_ignore_ascii_case(lit)
+            } else {
+                slice == lit
+            } {
                 res.push((end - n, end));
             }
         }
@@ -346,11 +407,15 @@ fn eval_single_pattern_pure(pat: &Pattern<'_>, data: &[u8]) -> Vec<(usize, usize
 
     if let Some(ext) = pat.ext {
         if let Some(hd) = ext.hamming_distance {
-            let Expression::Regex(s) = pat.expression else { unreachable!() };
+            let Expression::Regex(s) = pat.expression else {
+                unreachable!()
+            };
             return eval_hamming_regex(s, hd as usize, ci, data);
         }
         if let Some(ed) = ext.edit_distance {
-            let Expression::Regex(s) = pat.expression else { unreachable!() };
+            let Expression::Regex(s) = pat.expression else {
+                unreachable!()
+            };
             return eval_levenshtein_regex(s, ed as usize, ci, data);
         }
     }
@@ -397,7 +462,11 @@ fn eval_single_pattern_pure(pat: &Pattern<'_>, data: &[u8]) -> Vec<(usize, usize
         need_start_bos = true;
         expr = r;
     } else if let Some(r) = expr.strip_prefix('^') {
-        if multiline { need_start_line = true; } else { need_start_bos = true; }
+        if multiline {
+            need_start_line = true;
+        } else {
+            need_start_bos = true;
+        }
         expr = r;
     } else if let Some(r) = expr.strip_prefix("\\b") {
         need_start_wb = true;
@@ -414,7 +483,11 @@ fn eval_single_pattern_pure(pat: &Pattern<'_>, data: &[u8]) -> Vec<(usize, usize
         need_end_z = true;
         expr = r;
     } else if let Some(r) = expr.strip_suffix('$') {
-        if multiline { need_end_line = true; } else { need_end_z = true; }
+        if multiline {
+            need_end_line = true;
+        } else {
+            need_end_z = true;
+        }
         expr = r;
     } else if let Some(r) = expr.strip_suffix("\\b") {
         need_end_wb = true;
@@ -522,7 +595,10 @@ fn expand_simple_pattern_classes(expr: &str, caseless: bool) -> Vec<Vec<u8>> {
             let mut count = 1usize;
             if i < bytes.len() && bytes[i] == b'{' {
                 let end_b = bytes[i..].iter().position(|&c| c == b'}').unwrap() + i;
-                count = std::str::from_utf8(&bytes[i + 1..end_b]).unwrap().parse().unwrap();
+                count = std::str::from_utf8(&bytes[i + 1..end_b])
+                    .unwrap()
+                    .parse()
+                    .unwrap();
                 i = end_b + 1;
             }
             for _ in 0..count {
@@ -541,7 +617,12 @@ fn expand_simple_pattern_classes(expr: &str, caseless: bool) -> Vec<Vec<u8>> {
     seq
 }
 
-fn eval_hamming_regex(expr: &str, max_dist: usize, caseless: bool, data: &[u8]) -> Vec<(usize, usize)> {
+fn eval_hamming_regex(
+    expr: &str,
+    max_dist: usize,
+    caseless: bool,
+    data: &[u8],
+) -> Vec<(usize, usize)> {
     let pat = expand_simple_pattern_classes(expr, caseless);
     let plen = pat.len();
     let mut out = Vec::new();
@@ -560,7 +641,12 @@ fn eval_hamming_regex(expr: &str, max_dist: usize, caseless: bool, data: &[u8]) 
     out
 }
 
-fn eval_levenshtein_regex(expr: &str, max_dist: usize, caseless: bool, data: &[u8]) -> Vec<(usize, usize)> {
+fn eval_levenshtein_regex(
+    expr: &str,
+    max_dist: usize,
+    caseless: bool,
+    data: &[u8],
+) -> Vec<(usize, usize)> {
     let pat = expand_simple_pattern_classes(expr, caseless);
     let m = pat.len();
     let n = data.len();

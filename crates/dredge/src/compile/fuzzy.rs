@@ -1,10 +1,8 @@
 use crate::common::{CharReach, CompileError, ReportId};
-use crate::compile::ng::{
-    NG_NUM_SPECIALS, NG_START, NG_START_DS, NgGraph, reduce_graph,
-};
+use crate::compile::ng::{NG_NUM_SPECIALS, NG_START, NG_START_DS, NgGraph, reduce_graph};
+use dredge_syntax::PatternId;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
-use dredge_syntax::PatternId;
 
 #[derive(Clone, Copy)]
 enum FuzzyRawNode {
@@ -142,47 +140,44 @@ pub fn apply_fuzzy_graph(
         }
     }
 
-    let eps_reach = |origin: usize| -> (
-        Vec<usize>,
-        SmallVec<[ReportId; 2]>,
-        SmallVec<[ReportId; 2]>,
-    ) {
-        let mut visited = FxHashSet::default();
-        let mut stack = vec![origin];
-        let mut byte_targets = Vec::new();
-        let mut accs = SmallVec::new();
-        let mut eods = SmallVec::new();
+    let eps_reach =
+        |origin: usize| -> (Vec<usize>, SmallVec<[ReportId; 2]>, SmallVec<[ReportId; 2]>) {
+            let mut visited = FxHashSet::default();
+            let mut stack = vec![origin];
+            let mut byte_targets = Vec::new();
+            let mut accs = SmallVec::new();
+            let mut eods = SmallVec::new();
 
-        while let Some(u) = stack.pop() {
-            if !visited.insert(u) {
-                continue;
-            }
-            for &r in &out_accept_map[u] {
-                if !accs.contains(&r) {
-                    accs.push(r);
-                }
-            }
-            for &r in &out_eod_map[u] {
-                if !eods.contains(&r) {
-                    eods.push(r);
-                }
-            }
-            for &nxt in &edges[u] {
-                if nxt == raw_accept || nxt == raw_eod {
+            while let Some(u) = stack.pop() {
+                if !visited.insert(u) {
                     continue;
                 }
-                match nodes[nxt] {
-                    FuzzyRawNode::Eps => stack.push(nxt),
-                    FuzzyRawNode::Byte(_) => {
-                        if !byte_targets.contains(&nxt) {
-                            byte_targets.push(nxt);
+                for &r in &out_accept_map[u] {
+                    if !accs.contains(&r) {
+                        accs.push(r);
+                    }
+                }
+                for &r in &out_eod_map[u] {
+                    if !eods.contains(&r) {
+                        eods.push(r);
+                    }
+                }
+                for &nxt in &edges[u] {
+                    if nxt == raw_accept || nxt == raw_eod {
+                        continue;
+                    }
+                    match nodes[nxt] {
+                        FuzzyRawNode::Eps => stack.push(nxt),
+                        FuzzyRawNode::Byte(_) => {
+                            if !byte_targets.contains(&nxt) {
+                                byte_targets.push(nxt);
+                            }
                         }
                     }
                 }
             }
-        }
-        (byte_targets, accs, eods)
-    };
+            (byte_targets, accs, eods)
+        };
 
     let mut ng = NgGraph::new();
     let mut raw_to_ng = vec![usize::MAX; nodes.len()];

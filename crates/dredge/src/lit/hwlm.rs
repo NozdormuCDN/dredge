@@ -102,9 +102,7 @@ fn compile_hwlm_with_backend(
     let mut sync_unique_cnt = 0usize;
     for lit in &literals {
         let key = canonical_lit_key(&lit.bytes, lit.caseless);
-        if unique_keys.insert(key)
-            && lit.bytes.len() >= SYNC_MIN_LEN
-            && has_sync_anchor(&lit.bytes)
+        if unique_keys.insert(key) && lit.bytes.len() >= SYNC_MIN_LEN && has_sync_anchor(&lit.bytes)
         {
             sync_unique_cnt += 1;
         }
@@ -216,17 +214,29 @@ where
             let hdr = slab
                 .get_pod(Offset::<NoodleHeader>::from_raw(table.engine_offset))
                 .unwrap();
-            exec_noodle(slab, hdr, history, buf, groups, &mut exhausted, level, on_hit)
+            exec_noodle(
+                slab,
+                hdr,
+                history,
+                buf,
+                groups,
+                &mut exhausted,
+                level,
+                on_hit,
+            )
         }
         2 => {
             let hdr = slab
                 .get_pod(Offset::<TeddySlimHeader>::from_raw(table.engine_offset))
                 .unwrap();
             if start_offset > 0 {
-                let mut adj =
-                    |rep: ReportId, rel_end: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
-                        on_hit(rep, start_offset + rel_end, mlen, g, ex)
-                    };
+                let mut adj = |rep: ReportId,
+                               rel_end: usize,
+                               mlen: usize,
+                               g: &mut u64,
+                               ex: Option<&mut [u8]>| {
+                    on_hit(rep, start_offset + rel_end, mlen, g, ex)
+                };
                 exec_teddy_slim(
                     slab,
                     hdr,
@@ -238,7 +248,16 @@ where
                     &mut adj,
                 )
             } else {
-                exec_teddy_slim(slab, hdr, history, buf, groups, &mut exhausted, level, on_hit)
+                exec_teddy_slim(
+                    slab,
+                    hdr,
+                    history,
+                    buf,
+                    groups,
+                    &mut exhausted,
+                    level,
+                    on_hit,
+                )
             }
         }
         3 => {
@@ -246,10 +265,13 @@ where
                 .get_pod(Offset::<TeddyFatHeader>::from_raw(table.engine_offset))
                 .unwrap();
             if start_offset > 0 {
-                let mut adj =
-                    |rep: ReportId, rel_end: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
-                        on_hit(rep, start_offset + rel_end, mlen, g, ex)
-                    };
+                let mut adj = |rep: ReportId,
+                               rel_end: usize,
+                               mlen: usize,
+                               g: &mut u64,
+                               ex: Option<&mut [u8]>| {
+                    on_hit(rep, start_offset + rel_end, mlen, g, ex)
+                };
                 exec_teddy_fat(
                     slab,
                     hdr,
@@ -261,7 +283,16 @@ where
                     &mut adj,
                 )
             } else {
-                exec_teddy_fat(slab, hdr, history, buf, groups, &mut exhausted, level, on_hit)
+                exec_teddy_fat(
+                    slab,
+                    hdr,
+                    history,
+                    buf,
+                    groups,
+                    &mut exhausted,
+                    level,
+                    on_hit,
+                )
             }
         }
         4 => {
@@ -285,10 +316,13 @@ where
                 .get_pod(Offset::<TeddyFat512Header>::from_raw(table.engine_offset))
                 .unwrap();
             if start_offset > 0 {
-                let mut adj =
-                    |rep: ReportId, rel_end: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
-                        on_hit(rep, start_offset + rel_end, mlen, g, ex)
-                    };
+                let mut adj = |rep: ReportId,
+                               rel_end: usize,
+                               mlen: usize,
+                               g: &mut u64,
+                               ex: Option<&mut [u8]>| {
+                    on_hit(rep, start_offset + rel_end, mlen, g, ex)
+                };
                 exec_teddy_fat512(
                     slab,
                     hdr,
@@ -300,7 +334,16 @@ where
                     &mut adj,
                 )
             } else {
-                exec_teddy_fat512(slab, hdr, history, buf, groups, &mut exhausted, level, on_hit)
+                exec_teddy_fat512(
+                    slab,
+                    hdr,
+                    history,
+                    buf,
+                    groups,
+                    &mut exhausted,
+                    level,
+                    on_hit,
+                )
             }
         }
         6 => {
@@ -351,9 +394,10 @@ pub(crate) fn exec_hwlm_leaf(
             start_offset = found.saturating_sub(acc_off);
         }
     }
-    let mut cb = |rep: ReportId, end_pos: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
-        on_hit(rep, end_pos, mlen, g, ex)
-    };
+    let mut cb =
+        |rep: ReportId, end_pos: usize, mlen: usize, g: &mut u64, ex: Option<&mut [u8]>| {
+            on_hit(rep, end_pos, mlen, g, ex)
+        };
     exec_hwlm_non_sync_generic(
         slab,
         table,

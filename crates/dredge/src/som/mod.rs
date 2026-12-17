@@ -1,6 +1,5 @@
 use crate::common::{
-    AlignedSlab, ByteClassMap, BytecodeBuilder, CharReach, Offset, ReportId, SimdLevel,
-    SliceOffset,
+    AlignedSlab, ByteClassMap, BytecodeBuilder, CharReach, Offset, ReportId, SimdLevel, SliceOffset,
 };
 use crate::compile::{NG_NUM_SPECIALS, NG_START, NG_START_DS, NgGraph};
 use crate::nfa::accel::AccelScheme;
@@ -81,7 +80,11 @@ pub fn compile_som_automaton(
         let s_len = (succ_pool.len() as u32) - s_start;
         succ_ranges.push([s_start, s_len]);
 
-        if som_reset_flags.get(NG_NUM_SPECIALS + s).copied().unwrap_or(false) {
+        if som_reset_flags
+            .get(NG_NUM_SPECIALS + s)
+            .copied()
+            .unwrap_or(false)
+        {
             som_resets[s] = 1;
         }
 

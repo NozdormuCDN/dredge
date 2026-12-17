@@ -8,9 +8,12 @@ fn logical_parser_and_control_verbs() {
     let ast = parse_logical_combination("101 & (102 | !103)").unwrap();
     assert!(matches!(ast, LogicalOp::And(_)));
 
-    let parsed =
-        parse_regex_pattern(PatternId(1), "(*UTF8)(*UCP)\\w+dredge", PatternFlags::empty())
-            .unwrap();
+    let parsed = parse_regex_pattern(
+        PatternId(1),
+        "(*UTF8)(*UCP)\\w+dredge",
+        PatternFlags::empty(),
+    )
+    .unwrap();
     assert!(parsed.effective_flags.contains(PatternFlags::UTF8));
     assert!(parsed.effective_flags.contains(PatternFlags::UCP));
     assert!(!parsed.extracted.best_literals.is_empty());
@@ -27,7 +30,8 @@ fn core_automata_anchors_boundaries_and_utf8() {
     ];
     let db = Compiler::new().compile_block(&patterns).unwrap();
     let mut scratch = db.alloc_scratch();
-    let input = "first end_token\nstart_42 middle WORD_BEEF_no word_cafe! 你好88 a1234567z end_token";
+    let input =
+        "first end_token\nstart_42 middle WORD_BEEF_no word_cafe! 你好88 a1234567z end_token";
     let mut actual = Vec::new();
     db.scan(input.as_bytes(), &mut scratch, |ev| {
         actual.push(ev);
@@ -44,9 +48,17 @@ fn core_automata_anchors_boundaries_and_utf8() {
 #[test]
 fn differential_multi_regex_suite_against_oracle() {
     let pats = [
-        Pattern::regex(1, "GET /(?:api|v1|admin)/[a-z0-9_/-]+", PatternFlags::CASELESS),
+        Pattern::regex(
+            1,
+            "GET /(?:api|v1|admin)/[a-z0-9_/-]+",
+            PatternFlags::CASELESS,
+        ),
         Pattern::regex(2, "Host:\\s+[a-z0-9.-]+\\.internal", PatternFlags::CASELESS),
-        Pattern::regex(3, "\\b[0-9]{1,3}(?:\\.[0-9]{1,3}){3}\\b", PatternFlags::empty()),
+        Pattern::regex(
+            3,
+            "\\b[0-9]{1,3}(?:\\.[0-9]{1,3}){3}\\b",
+            PatternFlags::empty(),
+        ),
         Pattern::regex(4, "^POST /login", PatternFlags::MULTILINE),
         Pattern::regex(5, "HTTP/1\\.[01]$", PatternFlags::MULTILINE),
         Pattern::regex(

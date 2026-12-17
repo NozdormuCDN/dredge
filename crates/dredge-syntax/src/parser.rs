@@ -232,7 +232,10 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                     b'0'..=b'7' => {
                         let mut val = (next - b'0') as u32;
                         let mut adv = 2usize;
-                        while adv < 4 && i + adv < bytes.len() && matches!(bytes[i + adv], b'0'..=b'7') {
+                        while adv < 4
+                            && i + adv < bytes.len()
+                            && matches!(bytes[i + adv], b'0'..=b'7')
+                        {
                             let cand = val * 8 + (bytes[i + adv] - b'0') as u32;
                             if cand > 0xFF {
                                 break;
@@ -264,8 +267,8 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                         out.push_str("\\x2b\\x3c\\x3d\\x3e\\x7c\\x7e");
                         i += 6;
                     }
-                    b'a' | b'd' | b'D' | b'f' | b'n' | b'p' | b'P' | b'r' | b's' | b'S'
-                    | b't' | b'u' | b'U' | b'w' | b'W' => {
+                    b'a' | b'd' | b'D' | b'f' | b'n' | b'p' | b'P' | b'r' | b's' | b'S' | b't'
+                    | b'u' | b'U' | b'w' | b'W' => {
                         out.push('\\');
                         out.push(next as char);
                         i += 2;
@@ -330,7 +333,8 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                 b'0' => {
                     let mut val = 0u32;
                     let mut adv = 2usize;
-                    while adv < 4 && i + adv < bytes.len() && matches!(bytes[i + adv], b'0'..=b'7') {
+                    while adv < 4 && i + adv < bytes.len() && matches!(bytes[i + adv], b'0'..=b'7')
+                    {
                         val = val * 8 + (bytes[i + adv] - b'0') as u32;
                         adv += 1;
                     }
@@ -354,9 +358,31 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                         i += 2;
                     }
                 }
-                b'a' | b'b' | b'B' | b'd' | b'D' | b'f' | b'g' | b'G' | b'k' | b'n' | b'o'
-                | b'p' | b'P' | b'r' | b's' | b'S' | b't' | b'u' | b'U' | b'w' | b'W'
-                | b'X' | b'z' | b'A' | b'1'..=b'9' => {
+                b'a'
+                | b'b'
+                | b'B'
+                | b'd'
+                | b'D'
+                | b'f'
+                | b'g'
+                | b'G'
+                | b'k'
+                | b'n'
+                | b'o'
+                | b'p'
+                | b'P'
+                | b'r'
+                | b's'
+                | b'S'
+                | b't'
+                | b'u'
+                | b'U'
+                | b'w'
+                | b'W'
+                | b'X'
+                | b'z'
+                | b'A'
+                | b'1'..=b'9' => {
                     out.push('\\');
                     out.push(next as char);
                     i += 2;
@@ -619,28 +645,26 @@ pub fn parse_regex_pattern(
 
     let hir = rewrite_hir(raw_hir, prefilter, utf8 && !ucp);
 
-    let extracted = if effective_flags.contains(PatternFlags::CASELESS)
-        && !ucp
-        && !normalized.contains("-i")
-    {
-        let mut cs_pb = ParserBuilder::new();
-        cs_pb
-            .utf8(false)
-            .unicode(false)
-            .case_insensitive(false)
-            .dot_matches_new_line(effective_flags.contains(PatternFlags::DOTALL))
-            .multi_line(multiline);
-        if let Ok(cs_raw) = cs_pb.build().parse(&normalized) {
-            let cs_hir = rewrite_hir(cs_raw, prefilter, utf8);
-            let mut ext = extract_literals(&cs_hir);
-            ext.literals_caseless = true;
-            ext
+    let extracted =
+        if effective_flags.contains(PatternFlags::CASELESS) && !ucp && !normalized.contains("-i") {
+            let mut cs_pb = ParserBuilder::new();
+            cs_pb
+                .utf8(false)
+                .unicode(false)
+                .case_insensitive(false)
+                .dot_matches_new_line(effective_flags.contains(PatternFlags::DOTALL))
+                .multi_line(multiline);
+            if let Ok(cs_raw) = cs_pb.build().parse(&normalized) {
+                let cs_hir = rewrite_hir(cs_raw, prefilter, utf8);
+                let mut ext = extract_literals(&cs_hir);
+                ext.literals_caseless = true;
+                ext
+            } else {
+                extract_literals(&hir)
+            }
         } else {
             extract_literals(&hir)
-        }
-    } else {
-        extract_literals(&hir)
-    };
+        };
 
     Ok(ParsedRegex {
         id,

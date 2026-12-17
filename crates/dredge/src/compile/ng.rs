@@ -1,10 +1,10 @@
 use crate::common::{CharReach, CompileError, ReportId, ReportManager};
+use dredge_syntax::{ExprExt, ParsedRegex, PatternFlags, PatternId, SomMode};
 use fixedbitset::FixedBitSet;
 use regex_syntax::hir::{Class, Dot, Hir, HirKind, Look};
 use regex_syntax::utf8::{Utf8Sequence, Utf8Sequences};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use dredge_syntax::{ExprExt, ParsedRegex, PatternFlags, PatternId, SomMode};
 
 pub const NG_START: usize = 0;
 pub const NG_START_DS: usize = 1;
@@ -730,24 +730,58 @@ pub fn build_pattern_graph(
             }
 
             if tgt == raw_accept {
-                let attach_accept =
-                    |ng: &mut NgGraph, u: usize, u_is_word: Option<bool>, slot: &mut Option<ReportId>, rm: &mut ReportManager| {
-                        let end_flags = mask & (ASSERT_END | ASSERT_END_LF | ASSERT_END_Z);
-                        let word_flags = mask & (ASSERT_WORD | ASSERT_NOT_WORD);
+                let attach_accept = |ng: &mut NgGraph,
+                                     u: usize,
+                                     u_is_word: Option<bool>,
+                                     slot: &mut Option<ReportId>,
+                                     rm: &mut ReportManager| {
+                    let end_flags = mask & (ASSERT_END | ASSERT_END_LF | ASSERT_END_Z);
+                    let word_flags = mask & (ASSERT_WORD | ASSERT_NOT_WORD);
 
-                        if word_flags == 0 {
-                            if end_flags == 0 {
-                                ng.add_accept_report(u, base_report);
-                            } else if end_flags == ASSERT_END {
+                    if word_flags == 0 {
+                        if end_flags == 0 {
+                            ng.add_accept_report(u, base_report);
+                        } else if end_flags == ASSERT_END {
+                            ng.add_eod_report(u, base_report);
+                        } else if end_flags == ASSERT_END_Z {
+                            ng.add_eod_report(u, base_report);
+                            let nl = ng.add_vertex(CharReach::from_byte(b'\n'));
+                            ng.vertices[nl].pinned = true;
+                            ng.add_edge(u, nl);
+                            let adj = get_minus_one(slot, rm);
+                            ng.add_eod_report(nl, adj);
+                        } else if end_flags == ASSERT_END_LF {
+                            ng.add_eod_report(u, base_report);
+                            let nl = ng.add_vertex(CharReach::from_byte(b'\n'));
+                            ng.vertices[nl].pinned = true;
+                            ng.add_edge(u, nl);
+                            let adj = get_minus_one(slot, rm);
+                            ng.add_accept_report(nl, adj);
+                        }
+                    } else {
+                        let is_w = u_is_word.expect("word split required");
+                        let want_next_word = if (mask & ASSERT_WORD) != 0 {
+                            !is_w
+                        } else {
+                            is_w
+                        };
+                        let eod_matches = !want_next_word;
+
+                        if end_flags == ASSERT_END {
+                            if eod_matches {
                                 ng.add_eod_report(u, base_report);
-                            } else if end_flags == ASSERT_END_Z {
+                            }
+                        } else if end_flags == ASSERT_END_Z {
+                            if eod_matches {
                                 ng.add_eod_report(u, base_report);
                                 let nl = ng.add_vertex(CharReach::from_byte(b'\n'));
                                 ng.vertices[nl].pinned = true;
                                 ng.add_edge(u, nl);
                                 let adj = get_minus_one(slot, rm);
                                 ng.add_eod_report(nl, adj);
-                            } else if end_flags == ASSERT_END_LF {
+                            }
+                        } else if end_flags == ASSERT_END_LF {
+                            if eod_matches {
                                 ng.add_eod_report(u, base_report);
                                 let nl = ng.add_vertex(CharReach::from_byte(b'\n'));
                                 ng.vertices[nl].pinned = true;
@@ -756,45 +790,22 @@ pub fn build_pattern_graph(
                                 ng.add_accept_report(nl, adj);
                             }
                         } else {
-                            let is_w = u_is_word.expect("word split required");
-                            let want_next_word = if (mask & ASSERT_WORD) != 0 { !is_w } else { is_w };
-                            let eod_matches = !want_next_word;
-
-                            if end_flags == ASSERT_END {
-                                if eod_matches {
-                                    ng.add_eod_report(u, base_report);
-                                }
-                            } else if end_flags == ASSERT_END_Z {
-                                if eod_matches {
-                                    ng.add_eod_report(u, base_report);
-                                    let nl = ng.add_vertex(CharReach::from_byte(b'\n'));
-                                    ng.vertices[nl].pinned = true;
-                                    ng.add_edge(u, nl);
-                                    let adj = get_minus_one(slot, rm);
-                                    ng.add_eod_report(nl, adj);
-                                }
-                            } else if end_flags == ASSERT_END_LF {
-                                if eod_matches {
-                                    ng.add_eod_report(u, base_report);
-                                    let nl = ng.add_vertex(CharReach::from_byte(b'\n'));
-                                    ng.vertices[nl].pinned = true;
-                                    ng.add_edge(u, nl);
-                                    let adj = get_minus_one(slot, rm);
-                                    ng.add_accept_report(nl, adj);
-                                }
-                            } else {
-                                if eod_matches {
-                                    ng.add_eod_report(u, base_report);
-                                }
-                                let la_reach = if want_next_word { word_reach } else { non_word_reach };
-                                let la_v = ng.add_vertex(la_reach);
-                                ng.vertices[la_v].pinned = true;
-                                ng.add_edge(u, la_v);
-                                let adj = get_minus_one(slot, rm);
-                                ng.add_accept_report(la_v, adj);
+                            if eod_matches {
+                                ng.add_eod_report(u, base_report);
                             }
+                            let la_reach = if want_next_word {
+                                word_reach
+                            } else {
+                                non_word_reach
+                            };
+                            let la_v = ng.add_vertex(la_reach);
+                            ng.vertices[la_v].pinned = true;
+                            ng.add_edge(u, la_v);
+                            let adj = get_minus_one(slot, rm);
+                            ng.add_accept_report(la_v, adj);
                         }
-                    };
+                    }
+                };
 
                 if let Some(fv) = src_ms.full_v {
                     attach_accept(&mut ng, fv, None, &mut minus_one_report, rm);

@@ -40,7 +40,11 @@ impl CountingSetReg {
 
     #[inline(always)]
     pub fn can_exit(&self, min_c: u32) -> bool {
-        self.len > 0 && self.clock.wrapping_sub(self.spans[(self.head & 3) as usize][0]) >= min_c
+        self.len > 0
+            && self
+                .clock
+                .wrapping_sub(self.spans[(self.head & 3) as usize][0])
+                >= min_c
     }
 
     #[inline(always)]
@@ -294,7 +298,11 @@ fn classify_counter_reg(
                     }
                 }
             }
-            if popped == anc_nodes.len() && !too_many && !depths[v0].is_empty() && depths[v0].len() <= 4 {
+            if popped == anc_nodes.len()
+                && !too_many
+                && !depths[v0].is_empty()
+                && depths[v0].len() <= 4
+            {
                 return Some(CSA_REG_INTERVAL);
             }
         }
@@ -316,9 +324,7 @@ fn classify_counter_reg(
     // where `first_b.reach == reach`): every consecutive byte in `reach` enters `v0` with gap 1!
     if has_ds
         || v0_preds.iter().any(|&p| {
-            p >= NG_NUM_SPECIALS
-                && ng.vertices[p].reach == reach
-                && preds[p].contains(&NG_START_DS)
+            p >= NG_NUM_SPECIALS && ng.vertices[p].reach == reach && preds[p].contains(&NG_START_DS)
         })
     {
         return Some(CSA_REG_INTERVAL);
@@ -531,11 +537,7 @@ fn extract_csa_chains(ng: &NgGraph, min_unrolled_len: usize) -> Option<Vec<Extra
     }
     out.retain(|c| c.tail_succs.iter().all(|&s| !is_removed[s]));
 
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 pub(crate) fn has_beneficial_csa_chain(ng: &NgGraph) -> bool {
@@ -1230,15 +1232,8 @@ where
             }
             if let Some(hh) = hf_hdr {
                 if q < hh.hot_limit {
-                    let (nq, npos, nmin) = advance_hyperflex_hot_only(
-                        slab,
-                        hh,
-                        q,
-                        buf,
-                        pos,
-                        min_accel_offset,
-                        level,
-                    );
+                    let (nq, npos, nmin) =
+                        advance_hyperflex_hot_only(slab, hh, q, buf, pos, min_accel_offset, level);
                     q = nq;
                     pos = npos;
                     min_accel_offset = nmin;
@@ -1251,10 +1246,7 @@ where
                         break;
                     }
                 }
-            } else if q >= accel_min
-                && q < accept_min
-                && pos >= min_accel_offset
-                && pos + 16 <= len
+            } else if q >= accel_min && q < accept_min && pos >= min_accel_offset && pos + 16 <= len
             {
                 let a_idx = (q - accel_min) as usize;
                 let new_pos = skel_accels[a_idx].accelerate(buf, pos, level);
@@ -1460,7 +1452,13 @@ mod tests {
             rng_state
         };
 
-        for &(min_c, max_c) in &[(1u32, 100u32), (10, 200), (50, 200), (80, 150), (2000, 5000)] {
+        for &(min_c, max_c) in &[
+            (1u32, 100u32),
+            (10, 200),
+            (50, 200),
+            (80, 150),
+            (2000, 5000),
+        ] {
             assert!(3 * (max_c as u64) + 8 >= 4 * (min_c as u64));
             let mut reg = CountingSetReg {
                 clock: 0,

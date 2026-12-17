@@ -1,11 +1,6 @@
 use crate::platform::SimdLevel;
 
-pub fn detect_flood_end(
-    haystack: &[u8],
-    start: usize,
-    caseless: bool,
-    level: SimdLevel,
-) -> usize {
+pub fn detect_flood_end(haystack: &[u8], start: usize, caseless: bool, level: SimdLevel) -> usize {
     if start >= haystack.len() {
         return haystack.len();
     }

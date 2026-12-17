@@ -213,7 +213,8 @@ impl TruffleMask {
                 m_set,
                 _mm256_and_si256(_mm256_xor_si256(c, high_const), idx_mask),
             );
-            let s3 = _mm256_shuffle_epi8(bit_sel, _mm256_and_si256(_mm256_srli_epi16(c, 4), nib_mask));
+            let s3 =
+                _mm256_shuffle_epi8(bit_sel, _mm256_and_si256(_mm256_srli_epi16(c, 4), nib_mask));
             let res = _mm256_and_si256(_mm256_or_si256(s1, s2), s3);
             let non_zero = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(res, zero)) as u32);
             if non_zero != 0 {
@@ -229,7 +230,8 @@ impl TruffleMask {
                 m_set,
                 _mm256_and_si256(_mm256_xor_si256(c, high_const), idx_mask),
             );
-            let s3 = _mm256_shuffle_epi8(bit_sel, _mm256_and_si256(_mm256_srli_epi16(c, 4), nib_mask));
+            let s3 =
+                _mm256_shuffle_epi8(bit_sel, _mm256_and_si256(_mm256_srli_epi16(c, 4), nib_mask));
             let res = _mm256_and_si256(_mm256_or_si256(s1, s2), s3);
             let non_zero = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(res, zero)) as u32);
             if non_zero != 0 {
@@ -267,7 +269,8 @@ impl TruffleMask {
                 m_set,
                 _mm256_and_si256(_mm256_xor_si256(c, high_const), idx_mask),
             );
-            let s3 = _mm256_shuffle_epi8(bit_sel, _mm256_and_si256(_mm256_srli_epi16(c, 4), nib_mask));
+            let s3 =
+                _mm256_shuffle_epi8(bit_sel, _mm256_and_si256(_mm256_srli_epi16(c, 4), nib_mask));
             let res = _mm256_and_si256(_mm256_or_si256(s1, s2), s3);
             let non_zero = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(res, zero)) as u32);
             if non_zero != 0 {
@@ -305,7 +308,8 @@ impl TruffleMask {
                 m_set,
                 _mm512_and_si512(_mm512_xor_si512(c, high_const), idx_mask),
             );
-            let s3 = _mm512_shuffle_epi8(bit_sel, _mm512_and_si512(_mm512_srli_epi16(c, 4), nib_mask));
+            let s3 =
+                _mm512_shuffle_epi8(bit_sel, _mm512_and_si512(_mm512_srli_epi16(c, 4), nib_mask));
             let non_zero = _mm512_test_epi8_mask(_mm512_or_si512(s1, s2), s3);
             if non_zero != 0 {
                 return Some(i + non_zero.trailing_zeros() as usize);
@@ -320,7 +324,8 @@ impl TruffleMask {
                 m_set,
                 _mm512_and_si512(_mm512_xor_si512(c, high_const), idx_mask),
             );
-            let s3 = _mm512_shuffle_epi8(bit_sel, _mm512_and_si512(_mm512_srli_epi16(c, 4), nib_mask));
+            let s3 =
+                _mm512_shuffle_epi8(bit_sel, _mm512_and_si512(_mm512_srli_epi16(c, 4), nib_mask));
             let non_zero = _mm512_test_epi8_mask(_mm512_or_si512(s1, s2), s3);
             if non_zero != 0 {
                 return Some(tail + non_zero.trailing_zeros() as usize);

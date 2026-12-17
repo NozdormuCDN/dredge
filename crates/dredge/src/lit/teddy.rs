@@ -1,5 +1,7 @@
 use crate::common::{AlignedSlab, BytecodeBuilder, MmBitLayout, Offset, ReportId, SimdLevel};
-use crate::lit::confirm::{ConfirmHeader, ConfirmView, LiteralDef, canonical_lit_key, compile_confirm};
+use crate::lit::confirm::{
+    ConfirmHeader, ConfirmView, LiteralDef, canonical_lit_key, compile_confirm,
+};
 use bytemuck::{Pod, Zeroable};
 use indexmap::IndexMap;
 
@@ -353,20 +355,13 @@ where
         let mut m = *active_bmask;
         for pos in 0..mlen {
             let b = buf[end_pos + 1 - mlen + pos];
-            m &= header.lo_masks[pos][(b & 0x0F) as usize]
-                & header.hi_masks[pos][(b >> 4) as usize];
+            m &=
+                header.lo_masks[pos][(b & 0x0F) as usize] & header.hi_masks[pos][(b >> 4) as usize];
         }
         if m != 0 {
             let prev_g = *groups;
             if !cview.verify_at_end(
-                history,
-                buf,
-                end_pos,
-                m as u64,
-                groups,
-                exhausted,
-                last_ekey,
-                on_hit,
+                history, buf, end_pos, m as u64, groups, exhausted, last_ekey, on_hit,
             ) {
                 return false;
             }
@@ -406,12 +401,36 @@ where
 
     let lo0 = load128(&header.lo_masks[mlen - 1]);
     let hi0 = load128(&header.hi_masks[mlen - 1]);
-    let lo1 = if mlen >= 2 { load128(&header.lo_masks[mlen - 2]) } else { zero };
-    let hi1 = if mlen >= 2 { load128(&header.hi_masks[mlen - 2]) } else { zero };
-    let lo2 = if mlen >= 3 { load128(&header.lo_masks[mlen - 3]) } else { zero };
-    let hi2 = if mlen >= 3 { load128(&header.hi_masks[mlen - 3]) } else { zero };
-    let lo3 = if mlen >= 4 { load128(&header.lo_masks[0]) } else { zero };
-    let hi3 = if mlen >= 4 { load128(&header.hi_masks[0]) } else { zero };
+    let lo1 = if mlen >= 2 {
+        load128(&header.lo_masks[mlen - 2])
+    } else {
+        zero
+    };
+    let hi1 = if mlen >= 2 {
+        load128(&header.hi_masks[mlen - 2])
+    } else {
+        zero
+    };
+    let lo2 = if mlen >= 3 {
+        load128(&header.lo_masks[mlen - 3])
+    } else {
+        zero
+    };
+    let hi2 = if mlen >= 3 {
+        load128(&header.hi_masks[mlen - 3])
+    } else {
+        zero
+    };
+    let lo3 = if mlen >= 4 {
+        load128(&header.lo_masks[0])
+    } else {
+        zero
+    };
+    let hi3 = if mlen >= 4 {
+        load128(&header.hi_masks[0])
+    } else {
+        zero
+    };
 
     let ptr = buf.as_ptr();
     let mut i = mlen - 1;
@@ -531,12 +550,36 @@ where
 
     let lo0 = load_dup(&header.lo_masks[mlen - 1]);
     let hi0 = load_dup(&header.hi_masks[mlen - 1]);
-    let lo1 = if mlen >= 2 { load_dup(&header.lo_masks[mlen - 2]) } else { zero };
-    let hi1 = if mlen >= 2 { load_dup(&header.hi_masks[mlen - 2]) } else { zero };
-    let lo2 = if mlen >= 3 { load_dup(&header.lo_masks[mlen - 3]) } else { zero };
-    let hi2 = if mlen >= 3 { load_dup(&header.hi_masks[mlen - 3]) } else { zero };
-    let lo3 = if mlen >= 4 { load_dup(&header.lo_masks[0]) } else { zero };
-    let hi3 = if mlen >= 4 { load_dup(&header.hi_masks[0]) } else { zero };
+    let lo1 = if mlen >= 2 {
+        load_dup(&header.lo_masks[mlen - 2])
+    } else {
+        zero
+    };
+    let hi1 = if mlen >= 2 {
+        load_dup(&header.hi_masks[mlen - 2])
+    } else {
+        zero
+    };
+    let lo2 = if mlen >= 3 {
+        load_dup(&header.lo_masks[mlen - 3])
+    } else {
+        zero
+    };
+    let hi2 = if mlen >= 3 {
+        load_dup(&header.hi_masks[mlen - 3])
+    } else {
+        zero
+    };
+    let lo3 = if mlen >= 4 {
+        load_dup(&header.lo_masks[0])
+    } else {
+        zero
+    };
+    let hi3 = if mlen >= 4 {
+        load_dup(&header.hi_masks[0])
+    } else {
+        zero
+    };
 
     let ptr = buf.as_ptr();
     let mut i = mlen - 1;
@@ -656,12 +699,36 @@ where
 
     let lo0 = load_dup(&header.lo_masks[mlen - 1]);
     let hi0 = load_dup(&header.hi_masks[mlen - 1]);
-    let lo1 = if mlen >= 2 { load_dup(&header.lo_masks[mlen - 2]) } else { zero };
-    let hi1 = if mlen >= 2 { load_dup(&header.hi_masks[mlen - 2]) } else { zero };
-    let lo2 = if mlen >= 3 { load_dup(&header.lo_masks[mlen - 3]) } else { zero };
-    let hi2 = if mlen >= 3 { load_dup(&header.hi_masks[mlen - 3]) } else { zero };
-    let lo3 = if mlen >= 4 { load_dup(&header.lo_masks[0]) } else { zero };
-    let hi3 = if mlen >= 4 { load_dup(&header.hi_masks[0]) } else { zero };
+    let lo1 = if mlen >= 2 {
+        load_dup(&header.lo_masks[mlen - 2])
+    } else {
+        zero
+    };
+    let hi1 = if mlen >= 2 {
+        load_dup(&header.hi_masks[mlen - 2])
+    } else {
+        zero
+    };
+    let lo2 = if mlen >= 3 {
+        load_dup(&header.lo_masks[mlen - 3])
+    } else {
+        zero
+    };
+    let hi2 = if mlen >= 3 {
+        load_dup(&header.hi_masks[mlen - 3])
+    } else {
+        zero
+    };
+    let lo3 = if mlen >= 4 {
+        load_dup(&header.lo_masks[0])
+    } else {
+        zero
+    };
+    let hi3 = if mlen >= 4 {
+        load_dup(&header.hi_masks[0])
+    } else {
+        zero
+    };
 
     let ptr = buf.as_ptr();
     let mut i = mlen - 1;
@@ -866,14 +933,7 @@ where
         if m16 != 0 {
             let prev_g = *groups;
             if !cview.verify_at_end(
-                history,
-                buf,
-                end_pos,
-                m16 as u64,
-                groups,
-                exhausted,
-                last_ekey,
-                on_hit,
+                history, buf, end_pos, m16 as u64, groups, exhausted, last_ekey, on_hit,
             ) {
                 return false;
             }
@@ -916,25 +976,47 @@ where
     };
     let mut v_active = make_active(*active_bmask);
 
-    let load256 =
-        |arr: &[u8; 32]| unsafe { _mm256_loadu_si256(arr.as_ptr() as *const __m256i) };
+    let load256 = |arr: &[u8; 32]| unsafe { _mm256_loadu_si256(arr.as_ptr() as *const __m256i) };
     let lo0 = load256(&header.lo_masks[mlen - 1]);
     let hi0 = load256(&header.hi_masks[mlen - 1]);
-    let lo1 = if mlen >= 2 { load256(&header.lo_masks[mlen - 2]) } else { zero };
-    let hi1 = if mlen >= 2 { load256(&header.hi_masks[mlen - 2]) } else { zero };
-    let lo2 = if mlen >= 3 { load256(&header.lo_masks[mlen - 3]) } else { zero };
-    let hi2 = if mlen >= 3 { load256(&header.hi_masks[mlen - 3]) } else { zero };
-    let lo3 = if mlen >= 4 { load256(&header.lo_masks[0]) } else { zero };
-    let hi3 = if mlen >= 4 { load256(&header.hi_masks[0]) } else { zero };
+    let lo1 = if mlen >= 2 {
+        load256(&header.lo_masks[mlen - 2])
+    } else {
+        zero
+    };
+    let hi1 = if mlen >= 2 {
+        load256(&header.hi_masks[mlen - 2])
+    } else {
+        zero
+    };
+    let lo2 = if mlen >= 3 {
+        load256(&header.lo_masks[mlen - 3])
+    } else {
+        zero
+    };
+    let hi2 = if mlen >= 3 {
+        load256(&header.hi_masks[mlen - 3])
+    } else {
+        zero
+    };
+    let lo3 = if mlen >= 4 {
+        load256(&header.lo_masks[0])
+    } else {
+        zero
+    };
+    let hi3 = if mlen >= 4 {
+        load256(&header.hi_masks[0])
+    } else {
+        zero
+    };
 
     let ptr = buf.as_ptr();
     let mut i = mlen - 1;
     let mut lanes = [0u8; 32];
 
     'vec_loop: while i + 16 <= buf.len() {
-        let c0 = _mm256_broadcastsi128_si256(unsafe {
-            _mm_loadu_si128(ptr.add(i) as *const __m128i)
-        });
+        let c0 =
+            _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) });
         let mut res = _mm256_and_si256(
             v_active,
             _mm256_and_si256(
@@ -1144,14 +1226,7 @@ where
         if m32 != 0 {
             let prev_g = *groups;
             if !cview.verify_at_end(
-                history,
-                buf,
-                end_pos,
-                m32 as u64,
-                groups,
-                exhausted,
-                last_ekey,
-                on_hit,
+                history, buf, end_pos, m32 as u64, groups, exhausted, last_ekey, on_hit,
             ) {
                 return false;
             }
@@ -1196,25 +1271,46 @@ where
     };
     let mut v_active = make_active(*active_bmask);
 
-    let load512 =
-        |arr: &[u8; 64]| unsafe { _mm512_loadu_si512(arr.as_ptr() as *const __m512i) };
+    let load512 = |arr: &[u8; 64]| unsafe { _mm512_loadu_si512(arr.as_ptr() as *const __m512i) };
     let lo0 = load512(&header.lo_masks[mlen - 1]);
     let hi0 = load512(&header.hi_masks[mlen - 1]);
-    let lo1 = if mlen >= 2 { load512(&header.lo_masks[mlen - 2]) } else { zero };
-    let hi1 = if mlen >= 2 { load512(&header.hi_masks[mlen - 2]) } else { zero };
-    let lo2 = if mlen >= 3 { load512(&header.lo_masks[mlen - 3]) } else { zero };
-    let hi2 = if mlen >= 3 { load512(&header.hi_masks[mlen - 3]) } else { zero };
-    let lo3 = if mlen >= 4 { load512(&header.lo_masks[0]) } else { zero };
-    let hi3 = if mlen >= 4 { load512(&header.hi_masks[0]) } else { zero };
+    let lo1 = if mlen >= 2 {
+        load512(&header.lo_masks[mlen - 2])
+    } else {
+        zero
+    };
+    let hi1 = if mlen >= 2 {
+        load512(&header.hi_masks[mlen - 2])
+    } else {
+        zero
+    };
+    let lo2 = if mlen >= 3 {
+        load512(&header.lo_masks[mlen - 3])
+    } else {
+        zero
+    };
+    let hi2 = if mlen >= 3 {
+        load512(&header.hi_masks[mlen - 3])
+    } else {
+        zero
+    };
+    let lo3 = if mlen >= 4 {
+        load512(&header.lo_masks[0])
+    } else {
+        zero
+    };
+    let hi3 = if mlen >= 4 {
+        load512(&header.hi_masks[0])
+    } else {
+        zero
+    };
 
     let ptr = buf.as_ptr();
     let mut i = mlen - 1;
     let mut lanes = [0u8; 64];
 
     'vec_loop: while i + 16 <= buf.len() {
-        let c0 = _mm512_broadcast_i32x4(unsafe {
-            _mm_loadu_si128(ptr.add(i) as *const __m128i)
-        });
+        let c0 = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) });
         let mut res = _mm512_and_si512(
             v_active,
             _mm512_and_si512(

@@ -1220,7 +1220,6 @@ pub fn check_limex_accepts_at_end(
     false
 }
 
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 #[allow(clippy::too_many_arguments)]
@@ -1303,7 +1302,10 @@ where
         if _mm_testz_si128(ent, em_vec) == 0 {
             let mut ex_arr = [0u64; 2];
             unsafe {
-                _mm_storeu_si128(ex_arr.as_mut_ptr() as *mut __m128i, _mm_and_si128(ent, em_vec));
+                _mm_storeu_si128(
+                    ex_arr.as_mut_ptr() as *mut __m128i,
+                    _mm_and_si128(ent, em_vec),
+                );
             }
             for w in 0..2usize {
                 let mut bits = ex_arr[w];
@@ -1314,8 +1316,9 @@ where
                         let bit = bits.trailing_zeros();
                         bits &= bits - 1;
                         let rank = (base + (ew & ((1u64 << bit) - 1)).count_ones()) as usize;
-                        let succ =
-                            unsafe { _mm_loadu_si128(exc_succ_ptr.add(rank * 2) as *const __m128i) };
+                        let succ = unsafe {
+                            _mm_loadu_si128(exc_succ_ptr.add(rank * 2) as *const __m128i)
+                        };
                         nxt = _mm_or_si128(nxt, succ);
                     }
                 }
@@ -1347,10 +1350,7 @@ where
                                     state_candidates.as_mut_ptr() as *mut __m128i,
                                     cand,
                                 );
-                                _mm_storeu_si128(
-                                    scratch_entered.as_mut_ptr() as *mut __m128i,
-                                    ent,
-                                );
+                                _mm_storeu_si128(scratch_entered.as_mut_ptr() as *mut __m128i, ent);
                             }
                             return false;
                         }
@@ -1753,7 +1753,10 @@ mod tests {
 
         // Zero heap reallocation during `scan()` after `alloc_scratch()` pre-warming!
         assert_eq!(scratch.lazy_dfa.transitions.capacity(), trans_cap_before);
-        assert_eq!(scratch.lazy_dfa.tagged_by_state.capacity(), tagged_cap_before);
+        assert_eq!(
+            scratch.lazy_dfa.tagged_by_state.capacity(),
+            tagged_cap_before
+        );
         assert_eq!(scratch.lazy_dfa.transitions.as_ptr(), trans_ptr_before);
     }
 }

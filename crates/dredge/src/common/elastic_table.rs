@@ -4,7 +4,9 @@
 //! and non-greedy dynamic probe truncation of Farach-Colton, Krapivin & Kuszmaul (2025),
 //! *"Optimal Bounds for Open Addressing Without Reordering"*, Section 3 (Elastic Hashing).
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
+};
 
 /// Default target vacancy lower bound $\delta = 0.05$ (supports up to 95% effective load).
 pub const DEFAULT_DELTA: f64 = 0.05;
@@ -107,7 +109,9 @@ const fn key_fingerprint_bits(key_hash: u64) -> u64 {
 
 #[inline]
 const fn level_routing_bloom(key_hash: u64, target_level: usize) -> u64 {
-    let h = mix64(key_hash ^ ((target_level as u64).wrapping_add(0x9E37)).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let h = mix64(
+        key_hash ^ ((target_level as u64).wrapping_add(0x9E37)).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+    );
     let b1 = LVL_BLOOM_BASE + (h % LVL_BLOOM_BITS);
     let b2 = LVL_BLOOM_BASE + ((h >> 16) % LVL_BLOOM_BITS);
     (1u64 << b1) | (1u64 << b2)
@@ -115,7 +119,9 @@ const fn level_routing_bloom(key_hash: u64, target_level: usize) -> u64 {
 
 #[inline]
 const fn step_continuation_bloom(key_hash: u64, attempt_j: u32) -> u64 {
-    let h = mix64(key_hash ^ ((attempt_j as u64).wrapping_add(0x517C_C1B7)).wrapping_mul(PHI_MIX_CONST));
+    let h = mix64(
+        key_hash ^ ((attempt_j as u64).wrapping_add(0x517C_C1B7)).wrapping_mul(PHI_MIX_CONST),
+    );
     let b1 = STEP_BLOOM_BASE + (h % STEP_BLOOM_BITS);
     let b2 = STEP_BLOOM_BASE + ((h >> 16) % STEP_BLOOM_BITS);
     (1u64 << b1) | (1u64 << b2)
@@ -323,7 +329,9 @@ impl<V: Copy> ElasticU64Map<V> {
         if abs_slot >= self.layout.total_slots || (self.tags[abs_slot] & TAG_OCCUPIED) == 0 {
             return None;
         }
-        self.vals[abs_slot].as_ref().map(|v| (self.keys[abs_slot], v))
+        self.vals[abs_slot]
+            .as_ref()
+            .map(|v| (self.keys[abs_slot], v))
     }
 
     /// Resets the map in-place with zero heap allocations.
@@ -611,8 +619,14 @@ impl AtomicElasticSet {
     fn from_layout(layout: ElasticLayout) -> Self {
         let total = layout.total_slots;
         let num_levels = layout.num_levels();
-        let slots = (0..total).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
-        let winner = (0..total).map(|_| AtomicU8::new(0)).collect::<Vec<_>>().into_boxed_slice();
+        let slots = (0..total)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let winner = (0..total)
+            .map(|_| AtomicU8::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let level_used = (0..num_levels)
             .map(|_| AtomicU32::new(0))
             .collect::<Vec<_>>()
@@ -826,7 +840,10 @@ impl AtomicElasticSet {
                 continue;
             }
             let free = cap - used;
-            if l == start_lvl && l + 1 < num_levels && free <= self.layout.min_free_thresholds[l] as usize {
+            if l == start_lvl
+                && l + 1 < num_levels
+                && free <= self.layout.min_free_thresholds[l] as usize
+            {
                 continue;
             }
 
@@ -1005,7 +1022,11 @@ mod tests {
             if inserted_keys.contains(&candidate) {
                 continue;
             }
-            assert_eq!(map.get(candidate), None, "false positive on key={candidate}");
+            assert_eq!(
+                map.get(candidate),
+                None,
+                "false positive on key={candidate}"
+            );
             neg_checked += 1;
         }
 

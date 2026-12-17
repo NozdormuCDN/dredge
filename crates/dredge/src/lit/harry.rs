@@ -1,6 +1,4 @@
-use crate::common::{
-    AlignedSlab, BytecodeBuilder, MmBitLayout, Offset, ReportId, SimdLevel,
-};
+use crate::common::{AlignedSlab, BytecodeBuilder, MmBitLayout, Offset, ReportId, SimdLevel};
 use crate::lit::confirm::{
     ConfirmHeader, ConfirmView, LiteralDef, canonical_lit_key, compile_confirm, fold_ascii_upper,
 };
@@ -106,12 +104,7 @@ fn dp_partition_harry(
         for i in 0..=(m - b) {
             let mut best = f64::INFINITY;
             let mut best_j = i + 1;
-            for (j, dp_j) in dp
-                .iter()
-                .enumerate()
-                .take((m - (b - 1)) + 1)
-                .skip(i + 1)
-            {
+            for (j, dp_j) in dp.iter().enumerate().take((m - (b - 1)) + 1).skip(i + 1) {
                 let rem = dp_j[b - 1];
                 if rem.is_infinite() {
                     continue;
@@ -349,8 +342,16 @@ pub fn compile_harry(
         fp_5b += p5;
     }
 
-    let vbmi_mode = if global_min >= 2 && fp_6b <= 0.004 { 1 } else { 2 };
-    let avx2_mode = if global_min >= 2 && fp_5b <= 0.004 { 1 } else { 2 };
+    let vbmi_mode = if global_min >= 2 && fp_6b <= 0.004 {
+        1
+    } else {
+        2
+    };
+    let avx2_mode = if global_min >= 2 && fp_5b <= 0.004 {
+        1
+    } else {
+        2
+    };
     let cols_low = if vbmi_mode == 1 { cols_6b } else { cols_12l };
     let cols_high = cols_12h;
 
@@ -456,8 +457,7 @@ where
                 }
                 b_hits |= raw_inv[lane] & *active_bmask & (!0u8 << (b_idx + 1));
                 for (rem_lane, &inv_b) in raw_inv.iter().enumerate().take(W).skip(lane + 1) {
-                    if (valid_lanes_mask & (1u64 << rem_lane)) != 0
-                        && (inv_b & *active_bmask) != 0
+                    if (valid_lanes_mask & (1u64 << rem_lane)) != 0 && (inv_b & *active_bmask) != 0
                     {
                         lane_mask |= 1u64 << rem_lane;
                     }
@@ -541,7 +541,8 @@ where
             let u7 = _mm512_and_si512(v7, mask_df);
 
             let m0 = _mm512_permutexvar_epi8(_mm512_and_si512(v0, mask_3f), cl0);
-            let h0 = _mm512_permutexvar_epi8(_mm512_and_si512(_mm512_srli_epi16(v0, 6), mask_03), ch0);
+            let h0 =
+                _mm512_permutexvar_epi8(_mm512_and_si512(_mm512_srli_epi16(v0, 6), mask_03), ch0);
 
             let pair_step = |u: __m512i, w: __m512i, cl: __m512i, ch: __m512i| -> __m512i {
                 let il = _mm512_and_si512(
@@ -552,7 +553,10 @@ where
                     _mm512_xor_si512(w, _mm512_slli_epi16(_mm512_and_si512(u, mask_0f), 2)),
                     mask_3f,
                 );
-                _mm512_or_si512(_mm512_permutexvar_epi8(il, cl), _mm512_permutexvar_epi8(ih, ch))
+                _mm512_or_si512(
+                    _mm512_permutexvar_epi8(il, cl),
+                    _mm512_permutexvar_epi8(ih, ch),
+                )
             };
 
             let p0 = _mm512_or_si512(m0, h0);
@@ -610,7 +614,8 @@ where
             ((1u64 << copy_n) - 1) & (!0u64 << pos)
         };
         let active_vec = _mm512_set1_epi8(active_bmask as i8);
-        let hit_mask = _mm512_cmpneq_epi8_mask(_mm512_and_si512(inv, active_vec), zero) & valid_mask;
+        let hit_mask =
+            _mm512_cmpneq_epi8_mask(_mm512_and_si512(inv, active_vec), zero) & valid_mask;
         if hit_mask != 0 {
             let mut raw_inv = [0u8; 64];
             unsafe { _mm512_storeu_si512(raw_inv.as_mut_ptr() as *mut __m512i, inv) };
@@ -801,16 +806,49 @@ where
         let v6 = unsafe { _mm256_loadu_si256(ptr.sub(6) as *const __m256i) };
         let v7 = unsafe { _mm256_loadu_si256(ptr.sub(7) as *const __m256i) };
 
-        let load_tbl = |arr: &[u8; 32]| unsafe { _mm256_load_si256(arr.as_ptr() as *const __m256i) };
+        let load_tbl =
+            |arr: &[u8; 32]| unsafe { _mm256_load_si256(arr.as_ptr() as *const __m256i) };
 
-        let m0 = lookup_32(v0, load_tbl(&header.avx2_lo0[0]), load_tbl(&header.avx2_lo1[0]));
-        let m1 = lookup_32(v1, load_tbl(&header.avx2_lo0[1]), load_tbl(&header.avx2_lo1[1]));
-        let m2 = lookup_32(v2, load_tbl(&header.avx2_lo0[2]), load_tbl(&header.avx2_lo1[2]));
-        let m3 = lookup_32(v3, load_tbl(&header.avx2_lo0[3]), load_tbl(&header.avx2_lo1[3]));
-        let m4 = lookup_32(v4, load_tbl(&header.avx2_lo0[4]), load_tbl(&header.avx2_lo1[4]));
-        let m5 = lookup_32(v5, load_tbl(&header.avx2_lo0[5]), load_tbl(&header.avx2_lo1[5]));
-        let m6 = lookup_32(v6, load_tbl(&header.avx2_lo0[6]), load_tbl(&header.avx2_lo1[6]));
-        let m7 = lookup_32(v7, load_tbl(&header.avx2_lo0[7]), load_tbl(&header.avx2_lo1[7]));
+        let m0 = lookup_32(
+            v0,
+            load_tbl(&header.avx2_lo0[0]),
+            load_tbl(&header.avx2_lo1[0]),
+        );
+        let m1 = lookup_32(
+            v1,
+            load_tbl(&header.avx2_lo0[1]),
+            load_tbl(&header.avx2_lo1[1]),
+        );
+        let m2 = lookup_32(
+            v2,
+            load_tbl(&header.avx2_lo0[2]),
+            load_tbl(&header.avx2_lo1[2]),
+        );
+        let m3 = lookup_32(
+            v3,
+            load_tbl(&header.avx2_lo0[3]),
+            load_tbl(&header.avx2_lo1[3]),
+        );
+        let m4 = lookup_32(
+            v4,
+            load_tbl(&header.avx2_lo0[4]),
+            load_tbl(&header.avx2_lo1[4]),
+        );
+        let m5 = lookup_32(
+            v5,
+            load_tbl(&header.avx2_lo0[5]),
+            load_tbl(&header.avx2_lo1[5]),
+        );
+        let m6 = lookup_32(
+            v6,
+            load_tbl(&header.avx2_lo0[6]),
+            load_tbl(&header.avx2_lo1[6]),
+        );
+        let m7 = lookup_32(
+            v7,
+            load_tbl(&header.avx2_lo0[7]),
+            load_tbl(&header.avx2_lo1[7]),
+        );
 
         let low_or = _mm256_or_si256(
             _mm256_or_si256(_mm256_or_si256(m0, m1), _mm256_or_si256(m2, m3)),
@@ -822,13 +860,20 @@ where
                 load_tbl(&header.avx2_hi[0]),
                 _mm256_and_si256(_mm256_srli_epi16(v0, 4), mask_0f),
             );
-            let h1 = _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[1]), _mm256_and_si256(v0, mask_0f));
-            let h2 = _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[2]), _mm256_and_si256(v1, mask_0f));
-            let h3 = _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[3]), _mm256_and_si256(v2, mask_0f));
-            let h4 = _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[4]), _mm256_and_si256(v3, mask_0f));
-            let h5 = _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[5]), _mm256_and_si256(v4, mask_0f));
-            let h6 = _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[6]), _mm256_and_si256(v5, mask_0f));
-            let h7 = _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[7]), _mm256_and_si256(v6, mask_0f));
+            let h1 =
+                _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[1]), _mm256_and_si256(v0, mask_0f));
+            let h2 =
+                _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[2]), _mm256_and_si256(v1, mask_0f));
+            let h3 =
+                _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[3]), _mm256_and_si256(v2, mask_0f));
+            let h4 =
+                _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[4]), _mm256_and_si256(v3, mask_0f));
+            let h5 =
+                _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[5]), _mm256_and_si256(v4, mask_0f));
+            let h6 =
+                _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[6]), _mm256_and_si256(v5, mask_0f));
+            let h7 =
+                _mm256_shuffle_epi8(load_tbl(&header.avx2_hi[7]), _mm256_and_si256(v6, mask_0f));
 
             let high_or = _mm256_or_si256(
                 _mm256_or_si256(_mm256_or_si256(h0, h1), _mm256_or_si256(h2, h3)),
@@ -1051,8 +1096,8 @@ where
                 st |= col[(cur & 0x3F) as usize];
             }
         } else {
-            st |= header.cols_low[0][(b0 & 0x3F) as usize]
-                | header.cols_high[0][(b0 >> 6) as usize];
+            st |=
+                header.cols_low[0][(b0 & 0x3F) as usize] | header.cols_high[0][(b0 >> 6) as usize];
             let mut prev_nxt = b0;
             for k in 1..8usize {
                 let cur = get_byte(end_pos, k);
@@ -1213,8 +1258,20 @@ mod tests {
             buf[..8].copy_from_slice(needle);
             buf[len - 8..].copy_from_slice(needle);
             let mut expected = Vec::new();
-            exec_fdr(&fdr, fdr_header, &[], &buf, 0, &mut 1, &mut None, SimdLevel::Scalar,
-                &mut |r, e, l, _, _| { expected.push((r, e, l)); true });
+            exec_fdr(
+                &fdr,
+                fdr_header,
+                &[],
+                &buf,
+                0,
+                &mut 1,
+                &mut None,
+                SimdLevel::Scalar,
+                &mut |r, e, l, _, _| {
+                    expected.push((r, e, l));
+                    true
+                },
+            );
             assert_eq!(expected, [(ReportId(1), 7, 8), (ReportId(1), len - 1, 8)]);
 
             // Both start offsets include the first legal match end (7).
@@ -1224,8 +1281,20 @@ mod tests {
                         continue;
                     }
                     let mut hits = Vec::new();
-                    exec_harry(&harry, header, &[], &buf, start, &mut 1, &mut None, level,
-                        &mut |r, e, l, _, _| { hits.push((r, e, l)); true });
+                    exec_harry(
+                        &harry,
+                        header,
+                        &[],
+                        &buf,
+                        start,
+                        &mut 1,
+                        &mut None,
+                        level,
+                        &mut |r, e, l, _, _| {
+                            hits.push((r, e, l));
+                            true
+                        },
+                    );
                     assert_eq!(hits, expected, "len={len} start={start} level={level:?}");
                 }
             }
@@ -1246,9 +1315,11 @@ mod tests {
                 bucket: 0,
             });
         }
-        for (idx, short) in ["ab", "xyz", "SELECT", "UNION", "<?php", "/bin/sh", "cmd.exe"]
-            .iter()
-            .enumerate()
+        for (idx, short) in [
+            "ab", "xyz", "SELECT", "UNION", "<?php", "/bin/sh", "cmd.exe",
+        ]
+        .iter()
+        .enumerate()
         {
             lits.push(LiteralDef {
                 bytes: short.as_bytes().to_vec(),
@@ -1276,22 +1347,60 @@ mod tests {
 
         let sample = b"GET /index.php?q=union+select+1,2,3&cmd=/BIN/SH&x=ab&tail=crs_sig_rule_0420_payload_end_xyz_<?PHP_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_crs_sig_rule_0799_payload!";
 
-        for len in [1usize, 2, 7, 15, 31, 32, 33, 38, 39, 40, 63, 64, 65, 70, 71, 72, sample.len()] {
+        for len in [
+            1usize,
+            2,
+            7,
+            15,
+            31,
+            32,
+            33,
+            38,
+            39,
+            40,
+            63,
+            64,
+            65,
+            70,
+            71,
+            72,
+            sample.len(),
+        ] {
             let sub = &sample[..len.min(sample.len())];
             let mut hits_fdr = Vec::new();
             let mut g1 = 1u64;
-            exec_fdr(&s_fdr, f_hdr, &[], sub, 0, &mut g1, &mut None, SimdLevel::Avx2, &mut |r, e, l, _, _| {
-                hits_fdr.push((r, e, l));
-                true
-            });
+            exec_fdr(
+                &s_fdr,
+                f_hdr,
+                &[],
+                sub,
+                0,
+                &mut g1,
+                &mut None,
+                SimdLevel::Avx2,
+                &mut |r, e, l, _, _| {
+                    hits_fdr.push((r, e, l));
+                    true
+                },
+            );
 
             for lvl in [SimdLevel::Scalar, crate::common::host_platform().simd_level] {
                 let mut hits_h = Vec::new();
                 let mut g2 = 1u64;
-                exec_harry(&s_harry, h_hdr, &[], sub, 0, &mut g2, &mut None, lvl, &mut |r, e, l, _, _| {
-                    hits_h.push((r, e, l));
-                    true
-                });
+                exec_harry(
+                    &s_harry,
+                    h_hdr,
+                    &[],
+                    sub,
+                    0,
+                    &mut g2,
+                    &mut None,
+                    lvl,
+                    &mut |r, e, l, _, _| {
+                        hits_h.push((r, e, l));
+                        true
+                    },
+                );
                 hits_fdr.sort_by_key(|x| (x.1, x.0.0));
                 hits_h.sort_by_key(|x| (x.1, x.0.0));
                 assert_eq!(hits_h, hits_fdr, "mismatch on len={len} level={lvl:?}");
@@ -1303,10 +1412,20 @@ mod tests {
             let (h_part, c_part) = sample.split_at(split);
             let mut hits_fdr = Vec::new();
             let mut g1 = 1u64;
-            exec_fdr(&s_fdr, f_hdr, h_part, c_part, 0, &mut g1, &mut None, SimdLevel::Scalar, &mut |r, e, l, _, _| {
-                hits_fdr.push((r, e, l));
-                true
-            });
+            exec_fdr(
+                &s_fdr,
+                f_hdr,
+                h_part,
+                c_part,
+                0,
+                &mut g1,
+                &mut None,
+                SimdLevel::Scalar,
+                &mut |r, e, l, _, _| {
+                    hits_fdr.push((r, e, l));
+                    true
+                },
+            );
             let mut hits_h = Vec::new();
             let mut g2 = 1u64;
             exec_harry(
