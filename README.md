@@ -207,6 +207,14 @@ Measured back-to-back on **Intel Xeon Gold 6330 @ 2.00GHz** (`icelake-server`, `
 | **Logical Combinations** | Arbitrary boolean expressions (`&`, `\|`, `!`, parentheses) over sub-pattern IDs with subsumption pruning |
 | **Chimera Captures** | Full capture groups, backreferences, and lookarounds accelerated by `dredge` prefiltering |
 
+### 2026-12-19 Frozen Baseline Verification Summary
+
+Full measured data and release-readiness details are in [docs/RELEASE_VERIFICATION_20261219.zh-CN.md](docs/RELEASE_VERIFICATION_20261219.zh-CN.md) (baseline `16b4cff`):
+
+- **Architecture & Code Updates**: 100% pure-Rust, zero-C-FFI SIMD multi-pattern engine, `AVX-512BW` / SIMD accelerators, Rose/Chimera `mode_parity` and `capture_parity` regression suites (`docs/E06.zh-CN.md`), workspace `cargo clippy --workspace --all-targets -- -D warnings` clean (`0` warnings), and `6/6` whitelisted unit tests passing (`failed=0`).
+- **End-to-End WAF & Cluster Data (`P2.1_r2` & `G5.2`)**: Powers `zephrys` offline `bwrap` OWASP CRS v4.25.2 FTW verification (**`4,950 / 4,950`** cases across `319` files and `4,956` stages, `0` failures) and live `G5.2` Edge+WAF scanning (`<= 5.03 ms` P99 across `equal44`/`form80`/`json44`/`nested203`/`repeat203`, `0` errors).
+- **Release Readiness**: Multi-day cluster soak (`G5.2`/`G5.3`/`G1`) and external `cargo-deny` auditing remain pre-release follow-up items.
+
 ### Building & Testing
 
 ```bash
@@ -405,6 +413,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | **扩展语义** | `SOM_LEFTMOST`（`Small` / `Medium` / `Large`）、`SINGLEMATCH`、`QUIET`、`EXTENDED_BOOL`（`Pattern::ere`、`fuse_chain_ere`、`&` / `~` / 环视）、`ExprExt`（`min_offset`、`max_offset`、`min_length`、`edit_distance`、`hamming_distance`） |
 | **逻辑组合** | 基于子规则 ID 的任意布尔逻辑表达式（`&`、`\|`、`!` 与括号嵌套）与包含裁剪 |
 | **Chimera 捕获** | 完整捕获组、反向引用与环视，由 `dredge` 预过滤引擎加速 |
+
+### 2026-12-19 冻结基线验证摘要
+
+完整实测口径与发布就绪度说明请参阅 **[docs/RELEASE_VERIFICATION_20261219.zh-CN.md](docs/RELEASE_VERIFICATION_20261219.zh-CN.md)**（验证基线 `16b4cff`）：
+
+- **架构与代码变更**：100% 纯 Rust、零 C FFI 的 SIMD 多模式正则与字面量引擎、`AVX-512BW`/SIMD 加速器、Rose/Chimera 模式一致性与捕获一致性回归套件（`mode_parity` / `capture_parity`，详见 [docs/E06.zh-CN.md](docs/E06.zh-CN.md)）、全工作区 Clippy 零警告（`0` warnings），以及 `6/6` 白名单单元测试通过（`failed=0`）。
+- **驱动 WAF 与在线集群实测（`P2.1_r2` & `G5.2`）**：在离线 `bwrap` 沙箱中支撑 `zephrys` 完成 OWASP CRS v4.25.2 **`4,950 / 4,950`** 全量 FTW 回归（`319` 文件、`4,956` 阶段、`0` 失败），并在在线 `G5.2` Edge+WAF 复杂 JSON/Form/嵌套载荷压测下实现全链路 `<= 5.03 ms` P99 延迟（`0` 错误）。
+- **发布就绪度**：多日集群浸泡标定（`G5.2`/`G5.3`/`G1`）与外部 `cargo-deny` 审计仍为正式发版前的后续待办事项。
 
 ### 构建与测试
 
