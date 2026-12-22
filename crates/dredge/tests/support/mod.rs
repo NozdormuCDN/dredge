@@ -287,6 +287,20 @@ pub fn pure_rust_reference(
                 {
                     continue;
                 }
+                if ext.has_entropy_bounds() {
+                    let h = dredge_simd::entropy::shannon_entropy(&full[start..end]);
+                    let h_q8 = dredge_simd::entropy::clamp_entropy_to_q8(h);
+                    if let Some(min_e) = ext.min_entropy_q8
+                        && h_q8 < min_e
+                    {
+                        continue;
+                    }
+                    if let Some(max_e) = ext.max_entropy_q8
+                        && h_q8 > max_e
+                    {
+                        continue;
+                    }
+                }
             }
             let from = if pat.flags.contains(PatternFlags::SOM_LEFTMOST) {
                 let s64 = start as u64;

@@ -166,6 +166,8 @@ fn expr_ext_and_report_manager_invariants() {
         min_length: Some(8),
         edit_distance: Some(1),
         hamming_distance: None,
+        min_entropy_q8: None,
+        max_entropy_q8: None,
     };
     assert_eq!(valid_ext.validate(), Ok(()));
 

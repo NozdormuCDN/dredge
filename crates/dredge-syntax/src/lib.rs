@@ -10,6 +10,6 @@ pub use parser::{
     rewrite_hir,
 };
 pub use types::{
-    ExprExt, Expression, Pattern, PatternFlags, PatternId, SomHorizon, SomMode, ValidationError,
-    fuse_chain_ere, validate_flags,
+    ENTROPY_Q8_SCALE, ExprExt, Expression, MAX_ENTROPY_Q8, Pattern, PatternFlags, PatternId,
+    SomHorizon, SomMode, ValidationError, fuse_chain_ere, validate_flags,
 };

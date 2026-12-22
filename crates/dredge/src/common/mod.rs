@@ -16,8 +16,8 @@ pub use error::{CompileError, DatabaseError, ScanError};
 pub use funnel_table::{FlatLazyStateArena, FunnelBucket, FunnelTable, LazyStateRecord};
 pub use mmbit::{MmBitLayout, MmBitMut, MmBitView};
 pub use report::{
-    ExhaustionKey, PACKED_REPORT_EXTERNAL, PACKED_REPORT_QUIET, PACKED_REPORT_SOM_LEFT,
-    PackedReport, Report, ReportId, ReportKind, ReportManager,
+    ExhaustionKey, PACKED_REPORT_ENTROPY_BOUNDS, PACKED_REPORT_EXTERNAL, PACKED_REPORT_QUIET,
+    PACKED_REPORT_SOM_LEFT, PackedReport, Report, ReportId, ReportKind, ReportManager,
 };
 pub use slab::{
     AlignedSlab, AutomatonBackend, BytecodeBuilder, DATABASE_MAGIC, DATABASE_VERSION,

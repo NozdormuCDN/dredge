@@ -394,6 +394,12 @@ impl Database<Streaming> {
             dedup_bufs,
             false,
             on_match,
+        )
+        .with_window(
+            &hist_region[..stream.history_len as usize],
+            chunk,
+            stream.offset,
+            self.simd_level,
         );
 
         if (stream.flags & STREAM_FLAG_BOS_DELIVERED) == 0 {
@@ -569,6 +575,12 @@ impl Database<Streaming> {
             dedup_bufs,
             false,
             on_match,
+        )
+        .with_window(
+            &hist_region[..stream.history_len as usize],
+            &[],
+            stream.offset,
+            self.simd_level,
         );
 
         if (stream.flags & STREAM_FLAG_BOS_DELIVERED) == 0 {
@@ -637,6 +649,27 @@ impl Database<Streaming> {
         } else {
             Ok(ScanStatus::Terminated)
         }
+    }
+
+    /// Scans `chunk` into `stream` while updating `acc` with `chunk`'s byte frequency histogram
+    /// (skipped if the stream is already terminated).
+    pub fn scan_stream_with_entropy<F>(
+        &self,
+        stream: &mut Stream,
+        chunk: &[u8],
+        scratch: &mut Scratch,
+        acc: &mut dredge_simd::entropy::EntropyAccumulator,
+        caseless_entropy: bool,
+        on_match: F,
+    ) -> Result<ScanStatus, ScanError>
+    where
+        F: FnMut(MatchEvent) -> ScanControl,
+    {
+        if (stream.flags & STREAM_FLAG_TERMINATED) != 0 {
+            return Ok(ScanStatus::Terminated);
+        }
+        acc.update_with_level(chunk, caseless_entropy, self.simd_level);
+        self.scan_stream(stream, chunk, scratch, on_match)
     }
 }
 
@@ -752,7 +785,8 @@ impl Database<Vectored> {
                 dedup_bufs,
                 false,
                 &mut on_match,
-            );
+            )
+            .with_window(vectored_history, slice, offset, self.simd_level);
             let ok = exec_rose_chunk(
                 &self.slab,
                 rose,
@@ -793,7 +827,8 @@ impl Database<Vectored> {
                 dedup_bufs,
                 false,
                 &mut on_match,
-            );
+            )
+            .with_window(vectored_history, &[], 0, self.simd_level);
             let ok = exec_rose_chunk(
                 &self.slab,
                 rose,

@@ -67,6 +67,8 @@ fn literal_som_and_offset_constraints() {
             min_length: None,
             edit_distance: None,
             hamming_distance: None,
+            min_entropy_q8: None,
+            max_entropy_q8: None,
         }),
     ];
     let db = Compiler::new().compile_block(&patterns).unwrap();

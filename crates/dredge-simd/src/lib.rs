@@ -1,5 +1,6 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod entropy;
 pub mod flood;
 pub mod packed_pair;
 pub mod platform;

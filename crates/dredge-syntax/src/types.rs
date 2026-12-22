@@ -48,6 +48,12 @@ impl SomHorizon {
     }
 }
 
+/// Scale factor for Q8.8 fixed-point entropy constraints (`1.0` bit/byte = `256`).
+pub const ENTROPY_Q8_SCALE: u16 = 256;
+
+/// Maximum representable entropy in Q8.8 fixed-point (`8.0` bits/byte = `2048`).
+pub const MAX_ENTROPY_Q8: u16 = 8 * ENTROPY_Q8_SCALE;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ExprExt {
     pub min_offset: Option<u64>,
@@ -55,6 +61,10 @@ pub struct ExprExt {
     pub min_length: Option<u64>,
     pub edit_distance: Option<u32>,
     pub hamming_distance: Option<u32>,
+    /// Inclusive lower bound on matched-span Shannon entropy in Q8.8 bits/byte (`0..=2048`).
+    pub min_entropy_q8: Option<u16>,
+    /// Inclusive upper bound on matched-span Shannon entropy in Q8.8 bits/byte (`0..=2048`).
+    pub max_entropy_q8: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -65,6 +75,10 @@ pub enum ValidationError {
     MinLengthExceedsMaxOffset,
     #[error("edit_distance and hamming_distance cannot both be set")]
     ConflictingApproximateModes,
+    #[error("entropy bound must be in 0..=2048 (0.0..=8.0 bits/byte in Q8.8)")]
+    EntropyOutOfRange,
+    #[error("min_entropy must be less than or equal to max_entropy")]
+    MinEntropyExceedsMaxEntropy,
     #[error("SINGLEMATCH cannot be combined with SOM_LEFTMOST")]
     SingleMatchWithSom,
     #[error("QUIET cannot be combined with SOM_LEFTMOST")]
@@ -74,6 +88,58 @@ pub enum ValidationError {
 }
 
 impl ExprExt {
+    /// Converts finite bits/byte in `[0.0, 8.0]` into rounded Q8.8 fixed-point.
+    #[inline]
+    #[must_use]
+    pub fn try_entropy_to_q8(bits: f32) -> Option<u16> {
+        if bits.is_finite() && (0.0..=8.0).contains(&bits) {
+            Some((bits * f32::from(ENTROPY_Q8_SCALE)).round() as u16)
+        } else {
+            None
+        }
+    }
+
+    /// Converts Q8.8 fixed-point entropy back to `f32` bits/byte.
+    #[inline]
+    #[must_use]
+    pub const fn q8_to_entropy(q8: u16) -> f32 {
+        (q8 as f32) * (1.0 / (ENTROPY_Q8_SCALE as f32))
+    }
+
+    /// Sets inclusive lower bound on matched-span Shannon entropy (`0.0..=8.0` bits/byte).
+    /// Out-of-range or non-finite values store `u16::MAX` so [`Self::validate`] deterministically
+    /// returns [`ValidationError::EntropyOutOfRange`].
+    #[inline]
+    #[must_use]
+    pub fn with_min_entropy(mut self, min_bits: f32) -> Self {
+        self.min_entropy_q8 = Some(Self::try_entropy_to_q8(min_bits).unwrap_or(u16::MAX));
+        self
+    }
+
+    /// Sets inclusive upper bound on matched-span Shannon entropy (`0.0..=8.0` bits/byte).
+    /// Out-of-range or non-finite values store `u16::MAX` so [`Self::validate`] deterministically
+    /// returns [`ValidationError::EntropyOutOfRange`].
+    #[inline]
+    #[must_use]
+    pub fn with_max_entropy(mut self, max_bits: f32) -> Self {
+        self.max_entropy_q8 = Some(Self::try_entropy_to_q8(max_bits).unwrap_or(u16::MAX));
+        self
+    }
+
+    /// Sets both inclusive lower and upper matched-span entropy bounds (`0.0..=8.0` bits/byte).
+    #[inline]
+    #[must_use]
+    pub fn with_entropy_range(self, min_bits: f32, max_bits: f32) -> Self {
+        self.with_min_entropy(min_bits).with_max_entropy(max_bits)
+    }
+
+    /// Returns `true` if either `min_entropy_q8` or `max_entropy_q8` is configured.
+    #[inline]
+    #[must_use]
+    pub const fn has_entropy_bounds(&self) -> bool {
+        self.min_entropy_q8.is_some() || self.max_entropy_q8.is_some()
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         if let (Some(min_o), Some(max_o)) = (self.min_offset, self.max_offset)
             && min_o > max_o
@@ -88,6 +154,21 @@ impl ExprExt {
         if self.edit_distance.is_some() && self.hamming_distance.is_some() {
             return Err(ValidationError::ConflictingApproximateModes);
         }
+        if let Some(min_e) = self.min_entropy_q8
+            && min_e > MAX_ENTROPY_Q8
+        {
+            return Err(ValidationError::EntropyOutOfRange);
+        }
+        if let Some(max_e) = self.max_entropy_q8
+            && max_e > MAX_ENTROPY_Q8
+        {
+            return Err(ValidationError::EntropyOutOfRange);
+        }
+        if let (Some(min_e), Some(max_e)) = (self.min_entropy_q8, self.max_entropy_q8)
+            && min_e > max_e
+        {
+            return Err(ValidationError::MinEntropyExceedsMaxEntropy);
+        }
         Ok(())
     }
 
@@ -97,6 +178,8 @@ impl ExprExt {
             && self.min_length.is_none()
             && self.edit_distance.is_none()
             && self.hamming_distance.is_none()
+            && self.min_entropy_q8.is_none()
+            && self.max_entropy_q8.is_none()
     }
 }
 

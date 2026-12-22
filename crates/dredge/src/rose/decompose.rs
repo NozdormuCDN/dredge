@@ -538,7 +538,7 @@ pub fn try_extract_lookaround_lit_ex(
     if subs.len() >= 3
         && matches!(subs[0].kind(), HirKind::Look(Look::WordAscii))
         && !flags.contains(PatternFlags::SOM_LEFTMOST)
-        && ext.is_none_or(|e| e.min_length.unwrap_or(0) == 0)
+        && ext.is_none_or(|e| e.min_length.unwrap_or(0) == 0 && !e.has_entropy_bounds())
         && let HirKind::Repetition(rep) = subs[1].kind()
         && rep.min >= 1
         && rep.max.is_none()

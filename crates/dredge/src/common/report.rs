@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use dredge_syntax::{ExprExt, PatternFlags, PatternId, SomMode};
+use dredge_syntax::{ExprExt, MAX_ENTROPY_Q8, PatternFlags, PatternId, SomMode};
 use indexmap::IndexSet;
 
 #[repr(transparent)]
@@ -38,6 +38,8 @@ pub struct Report {
     pub min_offset: u64,
     pub max_offset: u64,
     pub min_length: u64,
+    pub min_entropy_q8: u16,
+    pub max_entropy_q8: u16,
     pub som: SomMode,
     pub offset_adjust: i32,
 }
@@ -56,9 +58,12 @@ pub struct PackedReport {
     pub role_id: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<PackedReport>() == 48);
+
 pub const PACKED_REPORT_EXTERNAL: u32 = 1 << 0;
 pub const PACKED_REPORT_QUIET: u32 = 1 << 1;
 pub const PACKED_REPORT_SOM_LEFT: u32 = 1 << 2;
+pub const PACKED_REPORT_ENTROPY_BOUNDS: u32 = 1 << 3;
 
 impl Report {
     pub fn to_packed(&self) -> PackedReport {
@@ -76,6 +81,12 @@ impl Report {
                 if self.som == SomMode::Leftmost {
                     flags |= PACKED_REPORT_SOM_LEFT;
                 }
+                let role_id = if self.min_entropy_q8 > 0 || self.max_entropy_q8 < MAX_ENTROPY_Q8 {
+                    flags |= PACKED_REPORT_ENTROPY_BOUNDS;
+                    (u32::from(self.max_entropy_q8) << 16) | u32::from(self.min_entropy_q8)
+                } else {
+                    u32::MAX
+                };
                 PackedReport {
                     pattern_id: pattern_id.0,
                     ekey: ekey.0,
@@ -85,7 +96,7 @@ impl Report {
                     max_offset: self.max_offset,
                     min_length: self.min_length,
                     offset_adjust: self.offset_adjust,
-                    role_id: u32::MAX,
+                    role_id,
                 }
             }
             ReportKind::InternalRole { role_id } => PackedReport {
@@ -141,6 +152,8 @@ impl ReportManager {
             min_offset: ext_val.min_offset.unwrap_or(0),
             max_offset: ext_val.max_offset.unwrap_or(u64::MAX),
             min_length: ext_val.min_length.unwrap_or(0),
+            min_entropy_q8: ext_val.min_entropy_q8.unwrap_or(0),
+            max_entropy_q8: ext_val.max_entropy_q8.unwrap_or(MAX_ENTROPY_Q8),
             som,
             offset_adjust: 0,
         };
@@ -154,6 +167,8 @@ impl ReportManager {
             min_offset: 0,
             max_offset: u64::MAX,
             min_length: 0,
+            min_entropy_q8: 0,
+            max_entropy_q8: MAX_ENTROPY_Q8,
             som: SomMode::None,
             offset_adjust,
         };

@@ -8,6 +8,7 @@
 pub mod api;
 pub mod common;
 pub mod compile;
+pub mod entropy;
 pub mod lit;
 pub mod nfa;
 pub mod rose;

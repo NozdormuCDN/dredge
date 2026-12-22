@@ -197,6 +197,7 @@ fn can_stop_single_rep(auto: &AutomatonHeader, reports: &[PackedReport]) -> bool
     let rep = &reports[(auto.single_rep_plus1 - 1) as usize];
     (rep.flags & PACKED_REPORT_EXTERNAL) != 0
         && (rep.flags & PACKED_REPORT_SOM_LEFT) == 0
+        && (rep.flags & crate::common::report::PACKED_REPORT_ENTROPY_BOUNDS) == 0
         && rep.ekey != u32::MAX
         && rep.min_offset == 0
         && rep.max_offset == u64::MAX

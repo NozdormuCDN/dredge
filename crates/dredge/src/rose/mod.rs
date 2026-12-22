@@ -37,6 +37,7 @@ use dredge_syntax::{
     parse_logical_combination, parse_regex_pattern,
 };
 use indexmap::IndexMap;
+use regex_syntax::hir::{Hir, HirKind};
 pub use runtime::{ActiveSuffix, init_rose_state};
 pub(crate) use runtime::{RawChunkHit, exec_rose_chunk};
 use rustc_hash::FxHashMap;
@@ -262,6 +263,40 @@ pub struct RoseHeader {
     pub max_auto_scratch: u32,
     pub max_som_states: u32,
     pub pad: u32,
+}
+
+fn hir_max_byte_len(hir: &Hir) -> Option<usize> {
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => Some(0),
+        HirKind::Literal(lit) => Some(lit.0.len()),
+        HirKind::Class(cls) => match cls {
+            regex_syntax::hir::Class::Bytes(_) => Some(1),
+            regex_syntax::hir::Class::Unicode(uc) => {
+                let max_cp = uc.iter().map(|r| r.end()).max().unwrap_or('\0');
+                Some(max_cp.len_utf8())
+            }
+        },
+        HirKind::Repetition(rep) => {
+            let max_r = rep.max? as usize;
+            let inner = hir_max_byte_len(&rep.sub)?;
+            inner.checked_mul(max_r)
+        }
+        HirKind::Capture(cap) => hir_max_byte_len(&cap.sub),
+        HirKind::Concat(items) => {
+            let mut sum = 0usize;
+            for item in items {
+                sum = sum.checked_add(hir_max_byte_len(item)?)?;
+            }
+            Some(sum)
+        }
+        HirKind::Alternation(items) => {
+            let mut best = 0usize;
+            for item in items {
+                best = best.max(hir_max_byte_len(item)?);
+            }
+            Some(best)
+        }
+    }
 }
 
 fn is_strictly_start_anchored(ng: &NgGraph) -> bool {
@@ -923,6 +958,12 @@ pub fn compile_rose(
                 None
             };
             if let Some(expr_str) = l_str {
+                if p.ext.is_some_and(|e| e.has_entropy_bounds()) {
+                    return Err(CompileError::Unsupported {
+                        id: p.id,
+                        reason: "entropy bounds are not supported directly on logical combination rules; attach them to sub-patterns",
+                    });
+                }
                 let raw_ast =
                     parse_logical_combination(expr_str).map_err(|e| CompileError::Syntax {
                         id: p.id,
@@ -952,8 +993,10 @@ pub fn compile_rose(
         } else {
             SomMode::None
         };
-        let needs_som_tracking =
-            som == SomMode::Leftmost || pat.ext.is_some_and(|e| e.min_length.unwrap_or(0) > 0);
+        let needs_som_tracking = som == SomMode::Leftmost
+            || pat
+                .ext
+                .is_some_and(|e| e.min_length.unwrap_or(0) > 0 || e.has_entropy_bounds());
         let fuzzy_dist = pat.ext.and_then(|e| {
             e.hamming_distance
                 .map(|d| (d, true))
@@ -976,7 +1019,9 @@ pub fn compile_rose(
             let is_ci = pat.flags.contains(PatternFlags::CASELESS);
             if raw_lit.len() == 1
                 && ekey != u32::MAX
-                && pat.ext.is_none_or(|e| e.min_length.unwrap_or(0) <= 1)
+                && pat
+                    .ext
+                    .is_none_or(|e| e.min_length.unwrap_or(0) <= 1 && !e.has_entropy_bounds())
             {
                 let ext_v = pat.ext.unwrap_or_default();
                 sep_entries.push(SepEntry::from_single_byte(
@@ -1079,6 +1124,14 @@ pub fn compile_rose(
             continue;
         }
 
+        if mode != ModeTag::Block && pat.ext.is_some_and(|e| e.has_entropy_bounds()) {
+            let req = match hir_max_byte_len(&parsed.hir) {
+                Some(max_l) if max_l <= 4096 => max_l.saturating_sub(1),
+                _ => 1024,
+            };
+            history_required = history_required.max(req.min(16384) as u32);
+        }
+
         let mut residual_parsed_opt: Option<ParsedRegex> = None;
 
         if fuzzy_dist.is_none() && !needs_som_tracking {
@@ -1101,7 +1154,9 @@ pub fn compile_rose(
                         .effective_flags
                         .contains(PatternFlags::SINGLEMATCH)
                     && !sub_parsed.effective_flags.contains(PatternFlags::QUIET)
-                    && pat.ext.is_none_or(|e| e.min_length.unwrap_or(0) <= 1)
+                    && pat
+                        .ext
+                        .is_none_or(|e| e.min_length.unwrap_or(0) <= 1 && !e.has_entropy_bounds())
                     && let Some(reach) = extract_single_byte_reach(&sub_parsed.hir)
                     && !reach.is_empty()
                 {
@@ -1127,7 +1182,9 @@ pub fn compile_rose(
                         rm_ref.register_external(pat.id, sub_parsed.effective_flags, pat.ext, som);
                     let ekey = report_ekey(rm_ref, rep);
                     if ekey != u32::MAX
-                        && pat.ext.is_none_or(|e| e.min_length.unwrap_or(0) <= 1)
+                        && pat.ext.is_none_or(|e| {
+                            e.min_length.unwrap_or(0) <= 1 && !e.has_entropy_bounds()
+                        })
                         && exact_lits.iter().any(|b| b.len() == 1)
                     {
                         let ext_v = pat.ext.unwrap_or_default();

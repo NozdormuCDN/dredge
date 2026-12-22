@@ -4,9 +4,9 @@ pub use stream::Stream;
 
 use crate::common::{
     AlignedSlab, AutomatonBackend, BytecodeBuilder, CompileError, DatabaseError, LiteralBackend,
-    MmBitLayout, MmBitMut, ModeTag, Offset, PACKED_REPORT_EXTERNAL, PACKED_REPORT_QUIET,
-    PACKED_REPORT_SOM_LEFT, PackedReport, Platform, ReportId, ReportKind, ReportManager, ScanError,
-    SimdLevel, SliceOffset, host_platform,
+    MmBitLayout, MmBitMut, ModeTag, Offset, PACKED_REPORT_ENTROPY_BOUNDS, PACKED_REPORT_EXTERNAL,
+    PACKED_REPORT_QUIET, PACKED_REPORT_SOM_LEFT, PackedReport, Platform, ReportId, ReportKind,
+    ReportManager, ScanError, SimdLevel, SliceOffset, host_platform,
 };
 use crate::compile::{NG_START, NG_START_DS, build_pattern_graph, merge_graphs};
 use crate::lit::{
@@ -296,6 +296,10 @@ pub(crate) struct ReportDeliverer<'a, F> {
     pub exhausted_dirty: &'a mut bool,
     pub dedup_bufs: &'a mut [Vec<u8>; 2],
     pub dedup_offsets: [u64; 2],
+    pub window_history: &'a [u8],
+    pub window_chunk: &'a [u8],
+    pub window_base_offset: u64,
+    pub simd_level: SimdLevel,
     pub callback: F,
 }
 
@@ -327,8 +331,62 @@ where
             exhausted_dirty,
             dedup_bufs,
             dedup_offsets: [u64::MAX, u64::MAX],
+            window_history: &[],
+            window_chunk: &[],
+            window_base_offset: 0,
+            simd_level: SimdLevel::Scalar,
             callback,
         }
+    }
+
+    #[inline]
+    pub fn with_window(
+        mut self,
+        history: &'a [u8],
+        chunk: &'a [u8],
+        base_offset: u64,
+        simd_level: SimdLevel,
+    ) -> Self {
+        self.window_history = history;
+        self.window_chunk = chunk;
+        self.window_base_offset = base_offset;
+        self.simd_level = simd_level;
+        self
+    }
+
+    #[inline]
+    fn slice_span(&self, start: u64, to: u64) -> (&[u8], &[u8]) {
+        if start >= to {
+            return (&[], &[]);
+        }
+        let base = self.window_base_offset;
+        let hist_len = self.window_history.len() as u64;
+        let hist_origin = base.saturating_sub(hist_len);
+        let chunk_end = base.saturating_add(self.window_chunk.len() as u64);
+
+        let clamped_start = start.max(hist_origin).min(chunk_end);
+        let clamped_end = to.max(hist_origin).min(chunk_end);
+        if clamped_start >= clamped_end {
+            return (&[], &[]);
+        }
+
+        let hist_part = if clamped_start < base && hist_len > 0 {
+            let h_from = (clamped_start - hist_origin) as usize;
+            let h_to = (clamped_end.min(base) - hist_origin) as usize;
+            &self.window_history[h_from..h_to]
+        } else {
+            &[]
+        };
+
+        let chunk_part = if clamped_end > base && !self.window_chunk.is_empty() {
+            let c_from = (clamped_start.max(base) - base) as usize;
+            let c_to = (clamped_end - base) as usize;
+            &self.window_chunk[c_from..c_to]
+        } else {
+            &[]
+        };
+
+        (hist_part, chunk_part)
     }
 
     #[inline]
@@ -363,6 +421,21 @@ where
         if rep.min_length > 0 {
             let start = known_from.unwrap_or(0);
             if to.saturating_sub(start) < rep.min_length {
+                return (true, None);
+            }
+        }
+        if (rep.flags & PACKED_REPORT_ENTROPY_BOUNDS) != 0 {
+            let raw_start = match known_from {
+                Some(s) if s != crate::som::SOM_PAST_HORIZON => s,
+                _ => 0,
+            };
+            let start = raw_start.min(to);
+            let (s1, s2) = self.slice_span(start, to);
+            let h = dredge_simd::entropy::shannon_entropy_slices(s1, s2, false, self.simd_level);
+            let h_q8 = dredge_simd::entropy::clamp_entropy_to_q8(h);
+            let min_q8 = (rep.role_id & 0xFFFF) as u16;
+            let max_q8 = (rep.role_id >> 16) as u16;
+            if h_q8 < min_q8 || h_q8 > max_q8 {
                 return (true, None);
             }
         }
@@ -561,7 +634,8 @@ impl Database<Block> {
             dedup_bufs,
             true,
             on_match,
-        );
+        )
+        .with_window(&[], data, 0, self.simd_level);
 
         for &rep_id in bos_reps {
             if !deliverer.deliver(rep_id, 0, Some(0)) {
@@ -817,6 +891,23 @@ impl Database<Block> {
             Ok(ScanStatus::Terminated)
         }
     }
+
+    /// Scans `data` while updating `acc` with its byte frequency histogram using the
+    /// database's active SIMD level.
+    pub fn scan_with_entropy<F>(
+        &self,
+        data: &[u8],
+        scratch: &mut Scratch,
+        acc: &mut dredge_simd::entropy::EntropyAccumulator,
+        caseless_entropy: bool,
+        on_match: F,
+    ) -> Result<ScanStatus, ScanError>
+    where
+        F: FnMut(MatchEvent) -> ScanControl,
+    {
+        acc.update_with_level(data, caseless_entropy, self.simd_level);
+        self.scan(data, scratch, on_match)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -924,6 +1015,7 @@ impl Compiler {
                         e.edit_distance.is_some()
                             || e.hamming_distance.is_some()
                             || e.min_length.unwrap_or(0) > 0
+                            || e.has_entropy_bounds()
                     })
             });
 
@@ -1024,8 +1116,11 @@ impl Compiler {
                 || p.flags.intersects(
                     PatternFlags::COMBINATION | PatternFlags::QUIET | PatternFlags::EXTENDED_BOOL,
                 )
-                || p.ext
-                    .is_some_and(|e| e.edit_distance.is_some() || e.hamming_distance.is_some())
+                || p.ext.is_some_and(|e| {
+                    e.edit_distance.is_some()
+                        || e.hamming_distance.is_some()
+                        || e.has_entropy_bounds()
+                })
         }) {
             return Ok(None);
         }
