@@ -1122,23 +1122,30 @@ unsafe fn diff_nibble_stats_avx512_icelake(sample: &[u8], lag: usize, is_sub: bo
         i += 64;
     }
 
-    let mut hi = unsafe { acc_hi.finish_icelake() };
-    let mut lo = unsafe { acc_lo.finish_icelake() };
-    let mut any_msb = !is_sub && _mm512_movepi8_mask(or_vec) != 0;
-
-    for j in i..n {
+    if i < n {
+        let rem = n - i;
+        let mask = (1u64 << rem) - 1;
+        let v0 = unsafe { _mm512_maskz_loadu_epi8(mask, ptr.add(i).cast()) };
+        let v1 = unsafe { _mm512_maskz_loadu_epi8(mask, ptr.add(i + lag).cast()) };
         let d = if is_sub {
-            sample[j + lag].wrapping_sub(sample[j])
+            _mm512_sub_epi8(v1, v0)
         } else {
-            let x = sample[j] ^ sample[j + lag];
-            if (x & 0x80) != 0 {
-                any_msb = true;
-            }
-            x
+            _mm512_xor_si512(v1, v0)
         };
-        hi[(d >> 4) as usize] += 1;
-        lo[(d & 0x0F) as usize] += 1;
+        if !is_sub {
+            or_vec = _mm512_or_si512(or_vec, _mm512_maskz_mov_epi8(mask, d));
+        }
+        let d_lo = _mm512_and_si512(d, mask_0f);
+        let d_hi = _mm512_and_si512(_mm512_srli_epi16(d, 4), mask_0f);
+        unsafe {
+            acc_lo.push_masked_icelake(mask, d_lo, lut_lo, lut_hi);
+            acc_hi.push_masked_icelake(mask, d_hi, lut_lo, lut_hi);
+        }
     }
+
+    let hi = unsafe { acc_hi.finish_icelake() };
+    let lo = unsafe { acc_lo.finish_icelake() };
+    let any_msb = !is_sub && _mm512_movepi8_mask(or_vec) != 0;
 
     let h = (entropy_from_16(&hi, n) + entropy_from_16(&lo, n)).min(8.0);
     (h, !is_sub && n >= 40 && !any_msb)
@@ -1181,23 +1188,30 @@ unsafe fn diff_nibble_stats_avx512_bw(sample: &[u8], lag: usize, is_sub: bool) -
         i += 64;
     }
 
-    let mut hi = unsafe { acc_hi.finish_bw() };
-    let mut lo = unsafe { acc_lo.finish_bw() };
-    let mut any_msb = !is_sub && _mm512_movepi8_mask(or_vec) != 0;
-
-    for j in i..n {
+    if i < n {
+        let rem = n - i;
+        let mask = (1u64 << rem) - 1;
+        let v0 = unsafe { _mm512_maskz_loadu_epi8(mask, ptr.add(i).cast()) };
+        let v1 = unsafe { _mm512_maskz_loadu_epi8(mask, ptr.add(i + lag).cast()) };
         let d = if is_sub {
-            sample[j + lag].wrapping_sub(sample[j])
+            _mm512_sub_epi8(v1, v0)
         } else {
-            let x = sample[j] ^ sample[j + lag];
-            if (x & 0x80) != 0 {
-                any_msb = true;
-            }
-            x
+            _mm512_xor_si512(v1, v0)
         };
-        hi[(d >> 4) as usize] += 1;
-        lo[(d & 0x0F) as usize] += 1;
+        if !is_sub {
+            or_vec = _mm512_or_si512(or_vec, _mm512_maskz_mov_epi8(mask, d));
+        }
+        let d_lo = _mm512_and_si512(d, mask_0f);
+        let d_hi = _mm512_and_si512(_mm512_srli_epi16(d, 4), mask_0f);
+        unsafe {
+            acc_lo.push_masked_bw(mask, d_lo, lut_lo, lut_hi);
+            acc_hi.push_masked_bw(mask, d_hi, lut_lo, lut_hi);
+        }
     }
+
+    let hi = unsafe { acc_hi.finish_bw() };
+    let lo = unsafe { acc_lo.finish_bw() };
+    let any_msb = !is_sub && _mm512_movepi8_mask(or_vec) != 0;
 
     let h = (entropy_from_16(&hi, n) + entropy_from_16(&lo, n)).min(8.0);
     (h, !is_sub && n >= 40 && !any_msb)

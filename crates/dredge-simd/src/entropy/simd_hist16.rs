@@ -365,6 +365,27 @@ impl Hist16Acc512 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512bitalg")]
     #[inline]
+    pub(crate) unsafe fn push_masked_icelake(
+        &mut self,
+        mask: u64,
+        idx0_15: core::arch::x86_64::__m512i,
+        lut_lo: core::arch::x86_64::__m512i,
+        lut_hi: core::arch::x86_64::__m512i,
+    ) {
+        use core::arch::x86_64::*;
+        unsafe {
+            self.lo
+                .push(_mm512_maskz_shuffle_epi8(mask, lut_lo, idx0_15));
+            self.hi
+                .push(_mm512_maskz_shuffle_epi8(mask, lut_hi, idx0_15));
+            if self.lo.is_full() {
+                self.flush_icelake();
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512bitalg")]
+    #[inline]
     pub(crate) unsafe fn flush_icelake(&mut self) {
         let (lo_s, hi_s) = self.counts.split_at_mut(8);
         let lo_slice: &mut [u32; 8] = lo_s.try_into().unwrap();
@@ -394,6 +415,27 @@ impl Hist16Acc512 {
         unsafe {
             self.lo.push(_mm512_shuffle_epi8(lut_lo, idx0_15));
             self.hi.push(_mm512_shuffle_epi8(lut_hi, idx0_15));
+            if self.lo.is_full() {
+                self.flush_bw();
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    pub(crate) unsafe fn push_masked_bw(
+        &mut self,
+        mask: u64,
+        idx0_15: core::arch::x86_64::__m512i,
+        lut_lo: core::arch::x86_64::__m512i,
+        lut_hi: core::arch::x86_64::__m512i,
+    ) {
+        use core::arch::x86_64::*;
+        unsafe {
+            self.lo
+                .push(_mm512_maskz_shuffle_epi8(mask, lut_lo, idx0_15));
+            self.hi
+                .push(_mm512_maskz_shuffle_epi8(mask, lut_hi, idx0_15));
             if self.lo.is_full() {
                 self.flush_bw();
             }

@@ -111,6 +111,9 @@ pub fn shannon_entropy_with_level(data: &[u8], caseless: bool, level: SimdLevel)
     if data.len() <= 64 {
         return short_shannon_with_level(data, caseless, level);
     }
+    if data.len() >= 512 && crate::flood::detect_flood_end(data, 0, caseless, level) == data.len() {
+        return 0.0;
+    }
     let hist = build_histogram_with_level(data, caseless, level);
     reduce_shannon_with_level(&hist, data.len(), level)
 }
@@ -1226,12 +1229,33 @@ pub(crate) fn build_histogram_with_level(
     #[cfg(target_arch = "x86_64")]
     {
         if data.len() >= 512 && level >= SimdLevel::Avx2 {
+            // Fast-path homogeneous prefix before zero-initializing the 8 KB bank array.
+            let prefix_end = crate::flood::detect_flood_end(data, 0, caseless, level);
+            if prefix_end == data.len() {
+                let first = if caseless {
+                    fold_ascii_byte(data[0])
+                } else {
+                    data[0]
+                };
+                let mut hist = [0u32; 256];
+                hist[first as usize] = data.len() as u32;
+                return hist;
+            }
             let mut banks = [[0u32; 256]; 8];
+            if prefix_end > 0 {
+                let first = if caseless {
+                    fold_ascii_byte(data[0])
+                } else {
+                    data[0]
+                };
+                banks[0][first as usize] = prefix_end as u32;
+            }
+            let rest = &data[prefix_end..];
             if level >= SimdLevel::Avx512Bw {
-                unsafe { accum_banks8_avx512(&mut banks, data, caseless) };
+                unsafe { accum_banks8_avx512(&mut banks, rest, caseless) };
                 return unsafe { merge_banks8_avx512(&banks) };
             }
-            unsafe { accum_banks8_avx2(&mut banks, data, caseless) };
+            unsafe { accum_banks8_avx2(&mut banks, rest, caseless) };
             return unsafe { merge_banks8_avx2(&banks) };
         }
     }

@@ -174,6 +174,38 @@ pub fn sliding_entropy_extrema_with_level(
         if level >= SimdLevel::Avx512Bw {
             while pos + 64 <= last_start {
                 let mut diff = unsafe { window_diff_mask_avx512(data, pos, window, caseless) };
+                if diff.count_ones() >= 48 {
+                    let burst_end = (pos + 256).min(last_start);
+                    while pos < burst_end {
+                        let out_b = if caseless {
+                            fold_ascii_byte(data[pos])
+                        } else {
+                            data[pos]
+                        };
+                        let in_b = if caseless {
+                            fold_ascii_byte(data[pos + window])
+                        } else {
+                            data[pos + window]
+                        };
+                        pos += 1;
+                        if out_b != in_b {
+                            let oc = counts[out_b as usize] as usize - 1;
+                            counts[out_b as usize] = oc as u16;
+                            let ic = counts[in_b as usize] as usize;
+                            counts[in_b as usize] = (ic + 1) as u16;
+                            sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
+                            if sum_q24 < min_sum_q24 {
+                                min_sum_q24 = sum_q24;
+                                max_offset = pos;
+                            }
+                            if sum_q24 > max_sum_q24 {
+                                max_sum_q24 = sum_q24;
+                                min_offset = pos;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 while diff != 0 {
                     let bit = diff.trailing_zeros() as usize;
                     diff &= diff - 1;
@@ -207,6 +239,38 @@ pub fn sliding_entropy_extrema_with_level(
         } else if level >= SimdLevel::Avx2 {
             while pos + 32 <= last_start {
                 let mut diff = unsafe { window_diff_mask_avx2(data, pos, window, caseless) };
+                if diff.count_ones() >= 24 {
+                    let burst_end = (pos + 256).min(last_start);
+                    while pos < burst_end {
+                        let out_b = if caseless {
+                            fold_ascii_byte(data[pos])
+                        } else {
+                            data[pos]
+                        };
+                        let in_b = if caseless {
+                            fold_ascii_byte(data[pos + window])
+                        } else {
+                            data[pos + window]
+                        };
+                        pos += 1;
+                        if out_b != in_b {
+                            let oc = counts[out_b as usize] as usize - 1;
+                            counts[out_b as usize] = oc as u16;
+                            let ic = counts[in_b as usize] as usize;
+                            counts[in_b as usize] = (ic + 1) as u16;
+                            sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
+                            if sum_q24 < min_sum_q24 {
+                                min_sum_q24 = sum_q24;
+                                max_offset = pos;
+                            }
+                            if sum_q24 > max_sum_q24 {
+                                max_sum_q24 = sum_q24;
+                                min_offset = pos;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 while diff != 0 {
                     let bit = diff.trailing_zeros() as usize;
                     diff &= diff - 1;

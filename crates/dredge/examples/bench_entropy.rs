@@ -1,8 +1,9 @@
 use dredge::entropy::{
-    EntropyAccumulator, entropy_exceeds_threshold, entropy_profile, probe_packet_entropy,
-    shannon_entropy, sliding_entropy_extrema, sync_structural_complexity,
+    EntropyAccumulator, entropy_exceeds_threshold_with_level, entropy_profile_with_level,
+    probe_packet_entropy_with_level, shannon_entropy_with_level,
+    sliding_entropy_extrema_with_level, sync_structural_complexity_with_level,
 };
-use dredge::host_platform;
+use dredge::{SimdLevel, host_platform};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -40,6 +41,121 @@ fn bench_ns(iters: usize, mut f: impl FnMut()) -> f64 {
     samples[2]
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_suite(
+    level: SimdLevel,
+    short_24: &[u8],
+    http_4k: &[u8],
+    rand_64k: &[u8],
+    homo_64k: &[u8],
+    pkt_1460: &[u8],
+    base: &EntropyAccumulator,
+    cur: &EntropyAccumulator,
+) {
+    println!("--- simd={level:?} ---");
+
+    let ns_short = bench_ns(50_000, || {
+        black_box(shannon_entropy_with_level(
+            black_box(short_24),
+            false,
+            level,
+        ));
+    });
+    println!("shannon_entropy(24B):        {ns_short:8.1} ns/op");
+
+    let ns_probe = bench_ns(50_000, || {
+        black_box(probe_packet_entropy_with_level(
+            black_box(pkt_1460),
+            0,
+            128,
+            level,
+        ));
+    });
+    println!(
+        "probe_packet_entropy(128B):  {ns_probe:8.1} ns/op ({:.2} Mpps/core)",
+        1_000.0 / ns_probe
+    );
+
+    let ns_prune_http = bench_ns(10_000, || {
+        black_box(entropy_exceeds_threshold_with_level(
+            black_box(http_4k),
+            6.8,
+            false,
+            level,
+        ));
+    });
+    println!(
+        "exceeds_threshold(http 4K):  {ns_prune_http:8.1} ns/op ({:.2} GiB/s)",
+        (http_4k.len() as f64) / ns_prune_http
+    );
+
+    let ns_h0_rand = bench_ns(2_000, || {
+        black_box(shannon_entropy_with_level(
+            black_box(rand_64k),
+            false,
+            level,
+        ));
+    });
+    println!(
+        "shannon_entropy(rand 64K):   {ns_h0_rand:8.1} ns/op ({:.2} GiB/s)",
+        (rand_64k.len() as f64) / ns_h0_rand
+    );
+
+    let ns_h0_homo = bench_ns(5_000, || {
+        black_box(shannon_entropy_with_level(
+            black_box(homo_64k),
+            false,
+            level,
+        ));
+    });
+    println!(
+        "shannon_entropy(homo 64K):   {ns_h0_homo:8.1} ns/op ({:.2} GiB/s)",
+        (homo_64k.len() as f64) / ns_h0_homo
+    );
+
+    let ns_prof = bench_ns(2_000, || {
+        black_box(entropy_profile_with_level(
+            black_box(rand_64k),
+            false,
+            level,
+        ));
+    });
+    println!(
+        "entropy_profile(rand 64K):   {ns_prof:8.1} ns/op ({:.2} GiB/s)",
+        (rand_64k.len() as f64) / ns_prof
+    );
+
+    let ns_sync = bench_ns(1_000, || {
+        black_box(sync_structural_complexity_with_level(
+            black_box(rand_64k),
+            false,
+            level,
+        ));
+    });
+    println!(
+        "sync_complexity(rand 64K):   {ns_sync:8.1} ns/op ({:.2} GiB/s)",
+        (rand_64k.len() as f64) / ns_sync
+    );
+
+    let ns_slide = bench_ns(500, || {
+        black_box(sliding_entropy_extrema_with_level(
+            black_box(rand_64k),
+            128,
+            false,
+            level,
+        ));
+    });
+    println!(
+        "sliding_extrema(rand 64K):   {ns_slide:8.1} ns/op ({:.2} GiB/s)",
+        (rand_64k.len() as f64) / ns_slide
+    );
+
+    let ns_jsd = bench_ns(20_000, || {
+        black_box(cur.js_divergence_with_level(black_box(base), level));
+    });
+    println!("js_divergence(256 bins):     {ns_jsd:8.1} ns/op");
+}
+
 fn main() {
     let plat = host_platform();
     println!("platform: arch={:?} simd={:?}", plat.arch, plat.simd_level);
@@ -50,73 +166,42 @@ fn main() {
     let homo_64k = vec![b'A'; 65536];
     let pkt_1460 = make_random(1460, 0x1234_5678_90AB_CDEF);
 
-    let ns_short = bench_ns(50_000, || {
-        black_box(shannon_entropy(black_box(short_24)));
-    });
-    println!("shannon_entropy(24B):        {ns_short:8.1} ns/op");
-
-    let ns_probe = bench_ns(50_000, || {
-        black_box(probe_packet_entropy(black_box(&pkt_1460), 0, 128));
-    });
-    println!(
-        "probe_packet_entropy(128B):  {ns_probe:8.1} ns/op ({:.2} Mpps/core)",
-        1_000.0 / ns_probe
-    );
-
-    let ns_prune_http = bench_ns(10_000, || {
-        black_box(entropy_exceeds_threshold(black_box(&http_4k), 6.8, false));
-    });
-    println!(
-        "exceeds_threshold(http 4K):  {ns_prune_http:8.1} ns/op ({:.2} GiB/s)",
-        (http_4k.len() as f64) / ns_prune_http
-    );
-
-    let ns_h0_rand = bench_ns(2_000, || {
-        black_box(shannon_entropy(black_box(&rand_64k)));
-    });
-    println!(
-        "shannon_entropy(rand 64K):   {ns_h0_rand:8.1} ns/op ({:.2} GiB/s)",
-        (rand_64k.len() as f64) / ns_h0_rand
-    );
-
-    let ns_h0_homo = bench_ns(5_000, || {
-        black_box(shannon_entropy(black_box(&homo_64k)));
-    });
-    println!(
-        "shannon_entropy(homo 64K):   {ns_h0_homo:8.1} ns/op ({:.2} GiB/s)",
-        (homo_64k.len() as f64) / ns_h0_homo
-    );
-
-    let ns_prof = bench_ns(2_000, || {
-        black_box(entropy_profile(black_box(&rand_64k), false));
-    });
-    println!(
-        "entropy_profile(rand 64K):   {ns_prof:8.1} ns/op ({:.2} GiB/s)",
-        (rand_64k.len() as f64) / ns_prof
-    );
-
-    let ns_sync = bench_ns(1_000, || {
-        black_box(sync_structural_complexity(black_box(&rand_64k), false));
-    });
-    println!(
-        "sync_complexity(rand 64K):   {ns_sync:8.1} ns/op ({:.2} GiB/s)",
-        (rand_64k.len() as f64) / ns_sync
-    );
-
-    let ns_slide = bench_ns(500, || {
-        black_box(sliding_entropy_extrema(black_box(&rand_64k), 128, false));
-    });
-    println!(
-        "sliding_extrema(rand 64K):   {ns_slide:8.1} ns/op ({:.2} GiB/s)",
-        (rand_64k.len() as f64) / ns_slide
-    );
-
     let mut base = EntropyAccumulator::new();
     let mut cur = EntropyAccumulator::new();
     base.update(&http_4k, false);
     cur.update(&rand_64k[..4096], false);
-    let ns_jsd = bench_ns(20_000, || {
-        black_box(cur.js_divergence(black_box(&base)));
-    });
-    println!("js_divergence(256 bins):     {ns_jsd:8.1} ns/op");
+
+    if plat.simd_level >= SimdLevel::Avx512Bw {
+        run_suite(
+            SimdLevel::Avx2,
+            short_24,
+            &http_4k,
+            &rand_64k,
+            &homo_64k,
+            &pkt_1460,
+            &base,
+            &cur,
+        );
+        run_suite(
+            plat.simd_level,
+            short_24,
+            &http_4k,
+            &rand_64k,
+            &homo_64k,
+            &pkt_1460,
+            &base,
+            &cur,
+        );
+    } else {
+        run_suite(
+            plat.simd_level,
+            short_24,
+            &http_4k,
+            &rand_64k,
+            &homo_64k,
+            &pkt_1460,
+            &base,
+            &cur,
+        );
+    }
 }
