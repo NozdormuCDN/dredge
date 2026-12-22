@@ -111,6 +111,7 @@ pub struct Scratch {
     pub(crate) ekey_cap: u32,
     pub(crate) dedup_cap: u32,
     pub(crate) exhausted_buf: Vec<u8>,
+    pub(crate) exhausted_dirty: bool,
     pub(crate) dedup_bufs: [Vec<u8>; 2],
     pub(crate) som_slots: Vec<u64>,
     pub(crate) work_buf: Vec<u64>,
@@ -140,6 +141,11 @@ impl Scratch {
             self.ekey_cap = root.ekey_count;
             let bytes = MmBitLayout::new(self.ekey_cap).byte_len();
             if self.exhausted_buf.len() < bytes {
+                if self.exhausted_dirty {
+                    MmBitMut::new(MmBitLayout::new(self.ekey_cap), &mut self.exhausted_buf)
+                        .clear_all();
+                    self.exhausted_dirty = false;
+                }
                 self.exhausted_buf.resize(bytes, 0);
             }
         }
@@ -287,6 +293,7 @@ pub(crate) struct ReportDeliverer<'a, F> {
     pub ekey_layout: MmBitLayout,
     pub dedup_layout: MmBitLayout,
     pub exhausted_buf: &'a mut [u8],
+    pub exhausted_dirty: &'a mut bool,
     pub dedup_bufs: &'a mut [Vec<u8>; 2],
     pub dedup_offsets: [u64; 2],
     pub callback: F,
@@ -301,20 +308,23 @@ where
         ekey_count: u32,
         dedup_count: u32,
         exhausted_buf: &'a mut [u8],
+        exhausted_dirty: &'a mut bool,
         dedup_bufs: &'a mut [Vec<u8>; 2],
         clear_exhausted: bool,
         callback: F,
     ) -> Self {
         let ekey_layout = MmBitLayout::new(ekey_count);
         let dedup_layout = MmBitLayout::new(dedup_count);
-        if clear_exhausted {
+        if clear_exhausted && *exhausted_dirty {
             MmBitMut::new(ekey_layout, exhausted_buf).clear_all();
+            *exhausted_dirty = false;
         }
         Self {
             reports,
             ekey_layout,
             dedup_layout,
             exhausted_buf,
+            exhausted_dirty,
             dedup_bufs,
             dedup_offsets: [u64::MAX, u64::MAX],
             callback,
@@ -375,6 +385,7 @@ where
         }
         if rep.ekey != u32::MAX {
             MmBitMut::new(self.ekey_layout, self.exhausted_buf).set(rep.ekey);
+            *self.exhausted_dirty = true;
         }
         if (rep.flags & PACKED_REPORT_QUIET) != 0 {
             return (true, Some(to));
@@ -523,6 +534,7 @@ impl Database<Block> {
 
         let Scratch {
             exhausted_buf,
+            exhausted_dirty,
             dedup_bufs,
             som_slots,
             work_buf,
@@ -545,6 +557,7 @@ impl Database<Block> {
             root.ekey_count,
             root.dedup_key_count,
             exhausted_buf,
+            exhausted_dirty,
             dedup_bufs,
             true,
             on_match,
@@ -567,6 +580,7 @@ impl Database<Block> {
         if root.engine_kind == ROOT_KIND_PURE_LITERAL {
             let ReportDeliverer {
                 exhausted_buf: ex_buf,
+                exhausted_dirty: ex_dirty,
                 dedup_bufs: d_bufs,
                 mut dedup_offsets,
                 mut callback,
@@ -722,6 +736,9 @@ impl Database<Block> {
                         break;
                     }
                 }
+            }
+            if exhausted_set_count > 0 {
+                *ex_dirty = true;
             }
 
             return if user_terminated {

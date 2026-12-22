@@ -39,20 +39,120 @@ pub struct TeddyFat512Header {
     pub pad1: [u8; 32],
 }
 
-fn assign_buckets(raw_literals: Vec<LiteralDef>, bucket_count: usize) -> Vec<LiteralDef> {
+#[inline]
+fn bucket_cost(lo: &[u16; 4], hi: &[u16; 4], mask_len: usize) -> u64 {
+    let mut cost = 1u64;
+    for pos in 0..mask_len {
+        let lo_c = u64::from(lo[pos].count_ones()).max(1);
+        let hi_c = u64::from(hi[pos].count_ones()).max(1);
+        cost = cost.saturating_mul(lo_c.saturating_mul(hi_c));
+    }
+    cost
+}
+
+#[inline]
+fn add_byte_to_u16_nibbles(b: u8, caseless: bool, lo: &mut u16, hi: &mut u16) {
+    *lo |= 1u16 << (b & 0x0F);
+    *hi |= 1u16 << (b >> 4);
+    if caseless && b.is_ascii_alphabetic() {
+        let alt = b ^ 0x20;
+        *lo |= 1u16 << (alt & 0x0F);
+        *hi |= 1u16 << (alt >> 4);
+    }
+}
+
+fn assign_buckets(
+    raw_literals: Vec<LiteralDef>,
+    bucket_count: usize,
+    mask_len: usize,
+) -> Vec<LiteralDef> {
+    debug_assert!((1..=32).contains(&bucket_count));
+    debug_assert!((1..=4).contains(&mask_len));
+
     let mut grouped: IndexMap<(Vec<u8>, bool), Vec<LiteralDef>> =
         IndexMap::with_capacity(raw_literals.len());
     for lit in raw_literals {
         let key = canonical_lit_key(&lit.bytes, lit.caseless);
         grouped.entry(key).or_default().push(lit);
     }
-    let mut out = Vec::new();
-    for (idx, (_, mut items)) in grouped.into_iter().enumerate() {
-        let b = (idx % bucket_count) as u8;
-        for item in &mut items {
-            item.bucket = b;
+
+    // Group patterns sharing identical canonicalized `mask_len`-byte suffix masks so they
+    // coalesce into the same Teddy bucket instead of colliding with unrelated suffixes.
+    let mut clusters: IndexMap<([u8; 4], bool), Vec<Vec<LiteralDef>>> =
+        IndexMap::with_capacity(grouped.len());
+    for ((canon_bytes, caseless), items) in grouped {
+        let mut suf = [0u8; 4];
+        let n = canon_bytes.len();
+        for pos in 0..mask_len {
+            let b = canon_bytes[n - mask_len + pos];
+            suf[pos] = if caseless { b.to_ascii_lowercase() } else { b };
         }
-        out.extend(items);
+        clusters.entry((suf, caseless)).or_default().push(items);
+    }
+
+    let mut sorted_clusters: Vec<(([u8; 4], bool), Vec<Vec<LiteralDef>>)> =
+        clusters.into_iter().collect();
+    sorted_clusters.sort_by(|(a, _), (b, _)| {
+        for pos in (0..mask_len).rev() {
+            let ord = a.0[pos].cmp(&b.0[pos]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.1.cmp(&b.1)
+    });
+
+    let mut lo_bits = [[0u16; 4]; 32];
+    let mut hi_bits = [[0u16; 4]; 32];
+    let mut cur_costs = [0u64; 32];
+    let mut counts = [0usize; 32];
+    let mut out = Vec::with_capacity(sorted_clusters.len());
+
+    for ((suf, caseless), groups) in sorted_clusters {
+        let mut c_lo = [0u16; 4];
+        let mut c_hi = [0u16; 4];
+        for pos in 0..mask_len {
+            add_byte_to_u16_nibbles(suf[pos], caseless, &mut c_lo[pos], &mut c_hi[pos]);
+        }
+        let cluster_len: usize = groups.iter().map(Vec::len).sum();
+
+        let mut best_b = 0usize;
+        let mut best_key = (u64::MAX, usize::MAX);
+        for b in 0..bucket_count {
+            let delta = if counts[b] == 0 {
+                // Prefer zero-delta coalescing into an existing bucket before consuming an empty
+                // bucket; otherwise place into an empty bucket with cost delta equal to cluster cost.
+                bucket_cost(&c_lo, &c_hi, mask_len)
+            } else {
+                let mut n_lo = lo_bits[b];
+                let mut n_hi = hi_bits[b];
+                for pos in 0..mask_len {
+                    n_lo[pos] |= c_lo[pos];
+                    n_hi[pos] |= c_hi[pos];
+                }
+                bucket_cost(&n_lo, &n_hi, mask_len).saturating_sub(cur_costs[b])
+            };
+            let key = (delta, counts[b]);
+            if key < best_key {
+                best_key = key;
+                best_b = b;
+            }
+        }
+
+        for pos in 0..mask_len {
+            lo_bits[best_b][pos] |= c_lo[pos];
+            hi_bits[best_b][pos] |= c_hi[pos];
+        }
+        cur_costs[best_b] = bucket_cost(&lo_bits[best_b], &hi_bits[best_b], mask_len);
+        counts[best_b] += cluster_len;
+
+        let b_u8 = best_b as u8;
+        for mut items in groups {
+            for item in &mut items {
+                item.bucket = b_u8;
+            }
+            out.extend(items);
+        }
     }
     out
 }
@@ -71,9 +171,9 @@ pub fn compile_teddy_slim(
     builder: &mut BytecodeBuilder,
     raw_literals: Vec<LiteralDef>,
 ) -> Offset<TeddySlimHeader> {
-    let literals = assign_buckets(raw_literals, 8);
-    let min_len = literals.iter().map(|l| l.bytes.len()).min().unwrap_or(1);
+    let min_len = raw_literals.iter().map(|l| l.bytes.len()).min().unwrap_or(1);
     let mask_len = min_len.min(4);
+    let literals = assign_buckets(raw_literals, 8, mask_len);
 
     let mut bucket_groups = [0u64; 8];
     let mut lo_masks = [[0u8; 16]; 4];
@@ -111,9 +211,9 @@ pub fn compile_teddy_fat(
     builder: &mut BytecodeBuilder,
     raw_literals: Vec<LiteralDef>,
 ) -> Offset<TeddyFatHeader> {
-    let literals = assign_buckets(raw_literals, 16);
-    let min_len = literals.iter().map(|l| l.bytes.len()).min().unwrap_or(1);
+    let min_len = raw_literals.iter().map(|l| l.bytes.len()).min().unwrap_or(1);
     let mask_len = min_len.min(4);
+    let literals = assign_buckets(raw_literals, 16, mask_len);
 
     let mut bucket_groups = [0u64; 16];
     let mut lo_masks = [[0u8; 32]; 4];
@@ -152,9 +252,9 @@ pub fn compile_teddy_fat512(
     builder: &mut BytecodeBuilder,
     raw_literals: Vec<LiteralDef>,
 ) -> Offset<TeddyFat512Header> {
-    let literals = assign_buckets(raw_literals, 32);
-    let min_len = literals.iter().map(|l| l.bytes.len()).min().unwrap_or(1);
+    let min_len = raw_literals.iter().map(|l| l.bytes.len()).min().unwrap_or(1);
     let mask_len = min_len.min(4);
+    let literals = assign_buckets(raw_literals, 32, mask_len);
 
     let mut bucket_groups = [0u64; 32];
     let mut lo_masks = [[0u8; 64]; 4];

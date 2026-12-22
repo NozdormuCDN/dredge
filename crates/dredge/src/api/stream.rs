@@ -384,11 +384,13 @@ impl Database<Streaming> {
         let (exhausted_buf, after_ek) = after_st.split_at_mut(ek_len);
         let (hist_region, inline_lbr_region) = after_ek.split_at_mut(h_cap);
 
+        let mut stream_ek_dirty = false;
         let mut deliverer = ReportDeliverer::new(
             reports,
             root.ekey_count,
             root.dedup_key_count,
             exhausted_buf,
+            &mut stream_ek_dirty,
             dedup_bufs,
             false,
             on_match,
@@ -557,11 +559,13 @@ impl Database<Streaming> {
         let (exhausted_buf, after_ek) = after_st.split_at_mut(ek_len);
         let (hist_region, inline_lbr_region) = after_ek.split_at_mut(h_cap);
 
+        let mut stream_ek_dirty = false;
         let mut deliverer = ReportDeliverer::new(
             reports,
             root.ekey_count,
             root.dedup_key_count,
             exhausted_buf,
+            &mut stream_ek_dirty,
             dedup_bufs,
             false,
             on_match,
@@ -665,6 +669,7 @@ impl Database<Vectored> {
 
         let Scratch {
             exhausted_buf,
+            exhausted_dirty,
             dedup_bufs,
             som_slots,
             work_buf,
@@ -682,7 +687,10 @@ impl Database<Vectored> {
             ..
         } = scratch;
 
-        MmBitMut::new(MmBitLayout::new(root.ekey_count), exhausted_buf).clear_all();
+        if *exhausted_dirty {
+            MmBitMut::new(MmBitLayout::new(root.ekey_count), exhausted_buf).clear_all();
+            *exhausted_dirty = false;
+        }
         active_lbr_bytes.clear();
         active_suffixes.clear();
         tail_overflow.clear();
@@ -702,6 +710,7 @@ impl Database<Vectored> {
                 root.ekey_count,
                 root.dedup_key_count,
                 exhausted_buf,
+                exhausted_dirty,
                 dedup_bufs,
                 false,
                 &mut on_match,
@@ -720,6 +729,7 @@ impl Database<Vectored> {
                 root.ekey_count,
                 root.dedup_key_count,
                 exhausted_buf,
+                exhausted_dirty,
                 dedup_bufs,
                 false,
                 &mut on_match,
@@ -738,6 +748,7 @@ impl Database<Vectored> {
                 root.ekey_count,
                 root.dedup_key_count,
                 exhausted_buf,
+                exhausted_dirty,
                 dedup_bufs,
                 false,
                 &mut on_match,
@@ -778,6 +789,7 @@ impl Database<Vectored> {
                 root.ekey_count,
                 root.dedup_key_count,
                 exhausted_buf,
+                exhausted_dirty,
                 dedup_bufs,
                 false,
                 &mut on_match,
