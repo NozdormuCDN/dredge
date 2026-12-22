@@ -3,6 +3,9 @@
 
 use crate::entropy::math::{entropy_from_16, fast_log2_u32, fold_ascii_byte};
 use crate::entropy::profile::shannon_entropy_with_level;
+use crate::entropy::simd_hist16::count_nibbles_pair_simd;
+#[cfg(target_arch = "x86_64")]
+use crate::platform::host_has_avx512_icelake;
 use crate::platform::{SimdLevel, host_platform};
 
 /// Lowercase ASCII letters (`a..=z`).
@@ -137,6 +140,31 @@ const fn build_class_lut() -> [u8; 256] {
 
 pub(crate) const ASCII_CLASS_LUT: [u8; 256] = build_class_lut();
 
+#[cfg(target_arch = "x86_64")]
+const fn class_lut_slice16(hi_nibble: usize) -> [i8; 16] {
+    let mut out = [0i8; 16];
+    let base = hi_nibble * 16;
+    let mut i = 0usize;
+    while i < 16 {
+        out[i] = ASCII_CLASS_LUT[base + i] as i8;
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+const ASCII_CLASS_H2: [i8; 16] = class_lut_slice16(2);
+#[cfg(target_arch = "x86_64")]
+const ASCII_CLASS_H3: [i8; 16] = class_lut_slice16(3);
+#[cfg(target_arch = "x86_64")]
+const ASCII_CLASS_H4: [i8; 16] = class_lut_slice16(4);
+#[cfg(target_arch = "x86_64")]
+const ASCII_CLASS_H5: [i8; 16] = class_lut_slice16(5);
+#[cfg(target_arch = "x86_64")]
+const ASCII_CLASS_H6: [i8; 16] = class_lut_slice16(6);
+#[cfg(target_arch = "x86_64")]
+const ASCII_CLASS_H7: [i8; 16] = class_lut_slice16(7);
+
 #[inline(always)]
 const fn is_printable_ascii(b: u8) -> bool {
     b >= 0x20 && b <= 0x7E
@@ -152,30 +180,24 @@ pub(crate) fn nibble_counts_with_level(
     if data.is_empty() {
         return ([0; 16], [0; 16]);
     }
-    if !caseless && data.len() >= 16 {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if level >= SimdLevel::Avx512Bw && data.len() >= 64 {
-                // SAFETY: `level` guarantees AVX-512F + AVX-512BW support.
-                return unsafe { nibble_counts_avx512(data) };
-            }
-            if level >= SimdLevel::Avx2 && data.len() >= 32 {
-                // SAFETY: `level` guarantees AVX2 support.
-                return unsafe { nibble_counts_avx2(data) };
-            }
-            if level >= SimdLevel::Sse42 {
-                // SAFETY: `level` guarantees SSE4.2 support.
-                return unsafe { nibble_counts_sse42(data) };
-            }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if level >= SimdLevel::Avx2 && data.len() >= 32 {
+            return count_nibbles_pair_simd(data, caseless, level);
         }
-        #[cfg(target_arch = "aarch64")]
-        {
-            if level >= SimdLevel::Neon {
-                // SAFETY: `level` guarantees NEON support.
-                return unsafe { nibble_counts_neon(data) };
-            }
+        if !caseless && level >= SimdLevel::Sse42 && data.len() >= 16 {
+            // SAFETY: `level` guarantees SSE4.2 support.
+            return unsafe { nibble_counts_sse42(data) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !caseless && level >= SimdLevel::Neon && data.len() >= 16 {
+            // SAFETY: `level` guarantees NEON support.
+            return unsafe { nibble_counts_neon(data) };
+        }
+    }
+    let _ = level;
     nibble_counts_scalar(data, caseless)
 }
 
@@ -225,94 +247,6 @@ unsafe fn nibble_counts_sse42(data: &[u8]) -> ([u32; 16], [u32; 16]) {
             hi[buf_hi[k] as usize] += 1;
         }
         i += 16;
-    }
-    for &b in &data[i..] {
-        hi[(b >> 4) as usize] += 1;
-        lo[(b & 0x0F) as usize] += 1;
-    }
-    (hi, lo)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn nibble_counts_avx2(data: &[u8]) -> ([u32; 16], [u32; 16]) {
-    use core::arch::x86_64::*;
-    // Register-resident 16-bucket byte-plane counters (accumulate up to 255 bytes per batch).
-    let mut hi = [0u32; 16];
-    let mut lo = [0u32; 16];
-    let mask_0f = _mm256_set1_epi8(0x0F);
-    let ptr = data.as_ptr();
-    let len = data.len();
-    let mut i = 0usize;
-
-    let mut buf_lo = [0u8; 32];
-    let mut buf_hi = [0u8; 32];
-    while i + 32 <= len {
-        // SAFETY: `i + 32 <= len`.
-        let v = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
-        let b0 = _mm256_set1_epi8(unsafe { *ptr.add(i) } as i8);
-        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, b0)) == -1i32 {
-            let byte = unsafe { *ptr.add(i) };
-            hi[(byte >> 4) as usize] += 32;
-            lo[(byte & 0x0F) as usize] += 32;
-            i += 32;
-            continue;
-        }
-        let v_lo = _mm256_and_si256(v, mask_0f);
-        let v_hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
-        // SAFETY: stack buffers are 32 bytes.
-        unsafe {
-            _mm256_storeu_si256(buf_lo.as_mut_ptr().cast::<__m256i>(), v_lo);
-            _mm256_storeu_si256(buf_hi.as_mut_ptr().cast::<__m256i>(), v_hi);
-        }
-        for k in 0..32 {
-            lo[buf_lo[k] as usize] += 1;
-            hi[buf_hi[k] as usize] += 1;
-        }
-        i += 32;
-    }
-    for &b in &data[i..] {
-        hi[(b >> 4) as usize] += 1;
-        lo[(b & 0x0F) as usize] += 1;
-    }
-    (hi, lo)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn nibble_counts_avx512(data: &[u8]) -> ([u32; 16], [u32; 16]) {
-    use core::arch::x86_64::*;
-    let mut hi = [0u32; 16];
-    let mut lo = [0u32; 16];
-    let mask_0f = _mm512_set1_epi8(0x0F);
-    let ptr = data.as_ptr();
-    let len = data.len();
-    let mut i = 0usize;
-    let mut buf_lo = [0u8; 64];
-    let mut buf_hi = [0u8; 64];
-    while i + 64 <= len {
-        // SAFETY: `i + 64 <= len`.
-        let v = unsafe { _mm512_loadu_si512(ptr.add(i).cast::<__m512i>()) };
-        let b0 = _mm512_set1_epi8(unsafe { *ptr.add(i) } as i8);
-        if _mm512_cmpneq_epi8_mask(v, b0) == 0 {
-            let byte = unsafe { *ptr.add(i) };
-            hi[(byte >> 4) as usize] += 64;
-            lo[(byte & 0x0F) as usize] += 64;
-            i += 64;
-            continue;
-        }
-        let v_lo = _mm512_and_si512(v, mask_0f);
-        let v_hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask_0f);
-        // SAFETY: stack buffers are 64 bytes.
-        unsafe {
-            _mm512_storeu_si512(buf_lo.as_mut_ptr().cast::<__m512i>(), v_lo);
-            _mm512_storeu_si512(buf_hi.as_mut_ptr().cast::<__m512i>(), v_hi);
-        }
-        for k in 0..64 {
-            lo[buf_lo[k] as usize] += 1;
-            hi[buf_hi[k] as usize] += 1;
-        }
-        i += 64;
     }
     for &b in &data[i..] {
         hi[(b >> 4) as usize] += 1;
@@ -461,6 +395,11 @@ fn update_run_from_mask(
         (1u64 << width) - 1
     };
     let m = mask & full_mask;
+    if m == 0 {
+        *cur_run = 0;
+        *in_prefix = false;
+        return;
+    }
     if *in_prefix {
         let lead = m.trailing_ones();
         *prefix_len += lead;
@@ -473,10 +412,6 @@ fn update_run_from_mask(
         if *cur_run > *max_run {
             *max_run = *cur_run;
         }
-        return;
-    }
-    if m == 0 {
-        *cur_run = 0;
         return;
     }
     let mut rem = m;
@@ -518,28 +453,46 @@ fn update_run_from_mask(
 unsafe fn popcount_ascii_nibbles_avx2(
     sample: &[u8],
 ) -> (u64, u32, u16, u16, u8, [u32; 16], [u32; 16]) {
+    use crate::entropy::simd_hist16::{Hist16Acc256, LUT_0_7_16, LUT_8_15_16};
     use core::arch::x86_64::*;
 
     let nib_pop = _mm256_setr_epi8(
         0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
         3, 4,
     );
+    let lut_lo =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(LUT_0_7_16.as_ptr().cast()) });
+    let lut_hi =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(LUT_8_15_16.as_ptr().cast()) });
+    let ch2 =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(ASCII_CLASS_H2.as_ptr().cast()) });
+    let ch3 =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(ASCII_CLASS_H3.as_ptr().cast()) });
+    let ch4 =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(ASCII_CLASS_H4.as_ptr().cast()) });
+    let ch5 =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(ASCII_CLASS_H5.as_ptr().cast()) });
+    let ch6 =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(ASCII_CLASS_H6.as_ptr().cast()) });
+    let ch7 =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(ASCII_CLASS_H7.as_ptr().cast()) });
     let mask_0f = _mm256_set1_epi8(0x0F);
     let lo_bound = _mm256_set1_epi8(0x1F); // > 0x1F  => >= 0x20
     let hi_bound = _mm256_set1_epi8(0x7F); // < 0x7F  => <= 0x7E
+    let two = _mm256_set1_epi8(2);
     let zero = _mm256_setzero_si256();
 
-    let mut pop_acc = _mm256_setzero_si256();
+    let mut pop_acc = zero;
+    let mut cls_acc = zero;
+    let mut any_ctrl01 = 0u32;
+    let mut any_high = 0u32;
     let mut ascii_count = 0u32;
     let mut prefix_len = 0u32;
     let mut in_prefix = true;
     let mut cur_run = 0u32;
     let mut max_run = 0u32;
-    let mut class_mask = 0u8;
-    let mut hi_cnt = [0u32; 16];
-    let mut lo_cnt = [0u32; 16];
-    let mut buf_lo = [0u8; 32];
-    let mut buf_hi = [0u8; 32];
+    let mut acc_hi = unsafe { Hist16Acc256::new() };
+    let mut acc_lo = unsafe { Hist16Acc256::new() };
 
     let ptr = sample.as_ptr();
     let len = sample.len();
@@ -570,16 +523,37 @@ unsafe fn popcount_ascii_nibbles_avx2(
             &mut max_run,
         );
 
-        // SAFETY: stack buffers are 32 bytes.
         unsafe {
-            _mm256_storeu_si256(buf_lo.as_mut_ptr().cast::<__m256i>(), v_lo);
-            _mm256_storeu_si256(buf_hi.as_mut_ptr().cast::<__m256i>(), v_hi);
+            acc_lo.push(v_lo, lut_lo, lut_hi);
+            acc_hi.push(v_hi, lut_lo, lut_hi);
         }
-        for k in 0..32 {
-            lo_cnt[buf_lo[k] as usize] += 1;
-            hi_cnt[buf_hi[k] as usize] += 1;
-            class_mask |= ASCII_CLASS_LUT[sample[i + k] as usize];
-        }
+
+        // Branchless exact ASCII class mask accumulation (no scalar LUT, no stack writes).
+        any_high |= _mm256_movemask_epi8(v) as u32;
+        any_ctrl01 |= _mm256_movemask_epi8(_mm256_cmpgt_epi8(two, v_hi)) as u32;
+        let m2 = _mm256_cmpeq_epi8(v_hi, two);
+        let m3 = _mm256_cmpeq_epi8(v_hi, _mm256_set1_epi8(3));
+        let m4 = _mm256_cmpeq_epi8(v_hi, _mm256_set1_epi8(4));
+        let m5 = _mm256_cmpeq_epi8(v_hi, _mm256_set1_epi8(5));
+        let m6 = _mm256_cmpeq_epi8(v_hi, _mm256_set1_epi8(6));
+        let m7 = _mm256_cmpeq_epi8(v_hi, _mm256_set1_epi8(7));
+        let c = _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_and_si256(m2, _mm256_shuffle_epi8(ch2, v_lo)),
+                _mm256_and_si256(m3, _mm256_shuffle_epi8(ch3, v_lo)),
+            ),
+            _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_and_si256(m4, _mm256_shuffle_epi8(ch4, v_lo)),
+                    _mm256_and_si256(m5, _mm256_shuffle_epi8(ch5, v_lo)),
+                ),
+                _mm256_or_si256(
+                    _mm256_and_si256(m6, _mm256_shuffle_epi8(ch6, v_lo)),
+                    _mm256_and_si256(m7, _mm256_shuffle_epi8(ch7, v_lo)),
+                ),
+            ),
+        );
+        cls_acc = _mm256_or_si256(cls_acc, c);
         i += 32;
     }
 
@@ -587,6 +561,23 @@ unsafe fn popcount_ascii_nibbles_avx2(
     // SAFETY: stack buffer is 32 bytes.
     unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), pop_acc) };
     let mut pop_sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+
+    let mut cls_lanes = [0u64; 4];
+    unsafe { _mm256_storeu_si256(cls_lanes.as_mut_ptr().cast::<__m256i>(), cls_acc) };
+    let mut cw = cls_lanes[0] | cls_lanes[1] | cls_lanes[2] | cls_lanes[3];
+    cw |= cw >> 32;
+    cw |= cw >> 16;
+    cw |= cw >> 8;
+    let mut class_mask = (cw & 0xFF) as u8;
+    if any_ctrl01 != 0 {
+        class_mask |= ASCII_CLASS_SPACE_CTRL;
+    }
+    if any_high != 0 {
+        class_mask |= ASCII_CLASS_HIGH_BIT;
+    }
+
+    let mut hi_cnt = unsafe { acc_hi.finish() };
+    let mut lo_cnt = unsafe { acc_lo.finish() };
 
     for &b in &sample[i..] {
         pop_sum += u64::from(b.count_ones());
@@ -721,31 +712,151 @@ unsafe fn popcount_ascii_nibbles_sse42(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn popcount_ascii_nibbles_avx512(
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512bitalg,avx512vpopcntdq")]
+unsafe fn popcount_ascii_nibbles_avx512_icelake(
     sample: &[u8],
 ) -> (u64, u32, u16, u16, u8, [u32; 16], [u32; 16]) {
+    use crate::entropy::simd_hist16::{Hist16Acc512, LUT_0_7_16, LUT_8_15_16};
     use core::arch::x86_64::*;
 
-    let nib_pop = _mm512_broadcast_i32x4(_mm_setr_epi8(
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-    ));
+    let lut_lo = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_0_7_16.as_ptr().cast()) });
+    let lut_hi = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_8_15_16.as_ptr().cast()) });
+    let cls_lut0 = unsafe { _mm512_loadu_si512(ASCII_CLASS_LUT.as_ptr().cast::<__m512i>()) };
+    let cls_lut1 =
+        unsafe { _mm512_loadu_si512(ASCII_CLASS_LUT.as_ptr().add(64).cast::<__m512i>()) };
     let mask_0f = _mm512_set1_epi8(0x0F);
     let lo_bound = _mm512_set1_epi8(0x1F);
     let hi_bound = _mm512_set1_epi8(0x7F);
+    let high_bit = _mm512_set1_epi8(0x80u8 as i8);
     let zero = _mm512_setzero_si512();
 
-    let mut pop_acc = _mm512_setzero_si512();
+    let mut pop_acc = zero;
+    let mut cls_acc = zero;
+    let mut any_high = 0u64;
     let mut ascii_count = 0u32;
     let mut prefix_len = 0u32;
     let mut in_prefix = true;
     let mut cur_run = 0u32;
     let mut max_run = 0u32;
-    let mut class_mask = 0u8;
-    let mut hi_cnt = [0u32; 16];
-    let mut lo_cnt = [0u32; 16];
-    let mut buf_lo = [0u8; 64];
-    let mut buf_hi = [0u8; 64];
+    let mut acc_hi = unsafe { Hist16Acc512::new() };
+    let mut acc_lo = unsafe { Hist16Acc512::new() };
+
+    let ptr = sample.as_ptr();
+    let len = sample.len();
+    let mut i = 0usize;
+
+    while i + 64 <= len {
+        // SAFETY: `i + 64 <= len`.
+        let v = unsafe { _mm512_loadu_si512(ptr.add(i).cast::<__m512i>()) };
+        let pc = _mm512_popcnt_epi8(v);
+        pop_acc = _mm512_add_epi64(pop_acc, _mm512_sad_epu8(pc, zero));
+
+        let amask = _mm512_cmpgt_epi8_mask(v, lo_bound) & _mm512_cmpgt_epi8_mask(hi_bound, v);
+        ascii_count += amask.count_ones();
+        update_run_from_mask(
+            amask,
+            64,
+            &mut in_prefix,
+            &mut prefix_len,
+            &mut cur_run,
+            &mut max_run,
+        );
+
+        let v_lo = _mm512_and_si512(v, mask_0f);
+        let v_hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask_0f);
+        unsafe {
+            acc_lo.push_icelake(v_lo, lut_lo, lut_hi);
+            acc_hi.push_icelake(v_hi, lut_lo, lut_hi);
+        }
+
+        let is_high = _mm512_test_epi8_mask(v, high_bit);
+        any_high |= is_high;
+        let cls = _mm512_maskz_permutex2var_epi8(!is_high, cls_lut0, v, cls_lut1);
+        cls_acc = _mm512_or_si512(cls_acc, cls);
+        i += 64;
+    }
+
+    let mut lanes = [0u64; 8];
+    unsafe { _mm512_storeu_si512(lanes.as_mut_ptr().cast::<__m512i>(), pop_acc) };
+    let mut pop_sum: u64 = lanes.iter().sum();
+
+    let mut cw = _mm512_reduce_or_epi32(cls_acc) as u32;
+    cw |= cw >> 16;
+    cw |= cw >> 8;
+    let mut class_mask = (cw & 0xFF) as u8;
+    if any_high != 0 {
+        class_mask |= ASCII_CLASS_HIGH_BIT;
+    }
+
+    let mut hi_cnt = unsafe { acc_hi.finish_icelake() };
+    let mut lo_cnt = unsafe { acc_lo.finish_icelake() };
+
+    for &b in &sample[i..] {
+        pop_sum += u64::from(b.count_ones());
+        class_mask |= ASCII_CLASS_LUT[b as usize];
+        hi_cnt[(b >> 4) as usize] += 1;
+        lo_cnt[(b & 0x0F) as usize] += 1;
+        if is_printable_ascii(b) {
+            ascii_count += 1;
+            if in_prefix {
+                prefix_len += 1;
+            }
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            in_prefix = false;
+            cur_run = 0;
+        }
+    }
+
+    (
+        pop_sum,
+        ascii_count,
+        prefix_len.min(u16::MAX as u32) as u16,
+        max_run.min(u16::MAX as u32) as u16,
+        class_mask,
+        hi_cnt,
+        lo_cnt,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn popcount_ascii_nibbles_avx512_bw(
+    sample: &[u8],
+) -> (u64, u32, u16, u16, u8, [u32; 16], [u32; 16]) {
+    use crate::entropy::simd_hist16::{Hist16Acc512, LUT_0_7_16, LUT_8_15_16};
+    use core::arch::x86_64::*;
+
+    let nib_pop = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    ));
+    let lut_lo = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_0_7_16.as_ptr().cast()) });
+    let lut_hi = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_8_15_16.as_ptr().cast()) });
+    let ch2 = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(ASCII_CLASS_H2.as_ptr().cast()) });
+    let ch3 = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(ASCII_CLASS_H3.as_ptr().cast()) });
+    let ch4 = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(ASCII_CLASS_H4.as_ptr().cast()) });
+    let ch5 = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(ASCII_CLASS_H5.as_ptr().cast()) });
+    let ch6 = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(ASCII_CLASS_H6.as_ptr().cast()) });
+    let ch7 = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(ASCII_CLASS_H7.as_ptr().cast()) });
+    let mask_0f = _mm512_set1_epi8(0x0F);
+    let lo_bound = _mm512_set1_epi8(0x1F);
+    let hi_bound = _mm512_set1_epi8(0x7F);
+    let zero = _mm512_setzero_si512();
+
+    let mut pop_acc = zero;
+    let mut cls_acc = zero;
+    let mut any_ctrl01 = 0u64;
+    let mut any_high = 0u64;
+    let mut ascii_count = 0u32;
+    let mut prefix_len = 0u32;
+    let mut in_prefix = true;
+    let mut cur_run = 0u32;
+    let mut max_run = 0u32;
+    let mut acc_hi = unsafe { Hist16Acc512::new() };
+    let mut acc_lo = unsafe { Hist16Acc512::new() };
 
     let ptr = sample.as_ptr();
     let len = sample.len();
@@ -773,16 +884,25 @@ unsafe fn popcount_ascii_nibbles_avx512(
             &mut max_run,
         );
 
-        // SAFETY: stack buffers are 64 bytes.
         unsafe {
-            _mm512_storeu_si512(buf_lo.as_mut_ptr().cast::<__m512i>(), v_lo);
-            _mm512_storeu_si512(buf_hi.as_mut_ptr().cast::<__m512i>(), v_hi);
+            acc_lo.push_bw(v_lo, lut_lo, lut_hi);
+            acc_hi.push_bw(v_hi, lut_lo, lut_hi);
         }
-        for k in 0..64 {
-            lo_cnt[buf_lo[k] as usize] += 1;
-            hi_cnt[buf_hi[k] as usize] += 1;
-            class_mask |= ASCII_CLASS_LUT[sample[i + k] as usize];
-        }
+
+        any_ctrl01 |= _mm512_cmplt_epu8_mask(v, _mm512_set1_epi8(0x20));
+        any_high |= _mm512_cmpge_epu8_mask(v, _mm512_set1_epi8(0x80u8 as i8));
+        let m2 = _mm512_cmpeq_epi8_mask(v_hi, _mm512_set1_epi8(2));
+        let m3 = _mm512_cmpeq_epi8_mask(v_hi, _mm512_set1_epi8(3));
+        let m4 = _mm512_cmpeq_epi8_mask(v_hi, _mm512_set1_epi8(4));
+        let m5 = _mm512_cmpeq_epi8_mask(v_hi, _mm512_set1_epi8(5));
+        let m6 = _mm512_cmpeq_epi8_mask(v_hi, _mm512_set1_epi8(6));
+        let m7 = _mm512_cmpeq_epi8_mask(v_hi, _mm512_set1_epi8(7));
+        cls_acc = _mm512_or_si512(cls_acc, _mm512_maskz_shuffle_epi8(m2, ch2, v_lo));
+        cls_acc = _mm512_or_si512(cls_acc, _mm512_maskz_shuffle_epi8(m3, ch3, v_lo));
+        cls_acc = _mm512_or_si512(cls_acc, _mm512_maskz_shuffle_epi8(m4, ch4, v_lo));
+        cls_acc = _mm512_or_si512(cls_acc, _mm512_maskz_shuffle_epi8(m5, ch5, v_lo));
+        cls_acc = _mm512_or_si512(cls_acc, _mm512_maskz_shuffle_epi8(m6, ch6, v_lo));
+        cls_acc = _mm512_or_si512(cls_acc, _mm512_maskz_shuffle_epi8(m7, ch7, v_lo));
         i += 64;
     }
 
@@ -790,6 +910,20 @@ unsafe fn popcount_ascii_nibbles_avx512(
     // SAFETY: stack buffer is 64 bytes.
     unsafe { _mm512_storeu_si512(lanes.as_mut_ptr().cast::<__m512i>(), pop_acc) };
     let mut pop_sum: u64 = lanes.iter().sum();
+
+    let mut cw = _mm512_reduce_or_epi32(cls_acc) as u32;
+    cw |= cw >> 16;
+    cw |= cw >> 8;
+    let mut class_mask = (cw & 0xFF) as u8;
+    if any_ctrl01 != 0 {
+        class_mask |= ASCII_CLASS_SPACE_CTRL;
+    }
+    if any_high != 0 {
+        class_mask |= ASCII_CLASS_HIGH_BIT;
+    }
+
+    let mut hi_cnt = unsafe { acc_hi.finish_bw() };
+    let mut lo_cnt = unsafe { acc_lo.finish_bw() };
 
     for &b in &sample[i..] {
         pop_sum += u64::from(b.count_ones());
@@ -951,11 +1085,228 @@ fn sub_lag1_nibble_upper(sample: &[u8]) -> f32 {
     (h_hi + h_lo).min(8.0)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512bitalg")]
+unsafe fn diff_nibble_stats_avx512_icelake(sample: &[u8], lag: usize, is_sub: bool) -> (f32, bool) {
+    use crate::entropy::simd_hist16::{Hist16Acc512, LUT_0_7_16, LUT_8_15_16};
+    use core::arch::x86_64::*;
+
+    let n = sample.len() - lag;
+    let lut_lo = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_0_7_16.as_ptr().cast()) });
+    let lut_hi = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_8_15_16.as_ptr().cast()) });
+    let mask_0f = _mm512_set1_epi8(0x0F);
+
+    let mut acc_hi = unsafe { Hist16Acc512::new() };
+    let mut acc_lo = unsafe { Hist16Acc512::new() };
+    let mut or_vec = _mm512_setzero_si512();
+    let ptr = sample.as_ptr();
+    let mut i = 0usize;
+
+    while i + 64 <= n {
+        let v0 = unsafe { _mm512_loadu_si512(ptr.add(i).cast::<__m512i>()) };
+        let v1 = unsafe { _mm512_loadu_si512(ptr.add(i + lag).cast::<__m512i>()) };
+        let d = if is_sub {
+            _mm512_sub_epi8(v1, v0)
+        } else {
+            _mm512_xor_si512(v1, v0)
+        };
+        if !is_sub {
+            or_vec = _mm512_or_si512(or_vec, d);
+        }
+        let d_lo = _mm512_and_si512(d, mask_0f);
+        let d_hi = _mm512_and_si512(_mm512_srli_epi16(d, 4), mask_0f);
+        unsafe {
+            acc_lo.push_icelake(d_lo, lut_lo, lut_hi);
+            acc_hi.push_icelake(d_hi, lut_lo, lut_hi);
+        }
+        i += 64;
+    }
+
+    let mut hi = unsafe { acc_hi.finish_icelake() };
+    let mut lo = unsafe { acc_lo.finish_icelake() };
+    let mut any_msb = !is_sub && _mm512_movepi8_mask(or_vec) != 0;
+
+    for j in i..n {
+        let d = if is_sub {
+            sample[j + lag].wrapping_sub(sample[j])
+        } else {
+            let x = sample[j] ^ sample[j + lag];
+            if (x & 0x80) != 0 {
+                any_msb = true;
+            }
+            x
+        };
+        hi[(d >> 4) as usize] += 1;
+        lo[(d & 0x0F) as usize] += 1;
+    }
+
+    let h = (entropy_from_16(&hi, n) + entropy_from_16(&lo, n)).min(8.0);
+    (h, !is_sub && n >= 40 && !any_msb)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn diff_nibble_stats_avx512_bw(sample: &[u8], lag: usize, is_sub: bool) -> (f32, bool) {
+    use crate::entropy::simd_hist16::{Hist16Acc512, LUT_0_7_16, LUT_8_15_16};
+    use core::arch::x86_64::*;
+
+    let n = sample.len() - lag;
+    let lut_lo = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_0_7_16.as_ptr().cast()) });
+    let lut_hi = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_8_15_16.as_ptr().cast()) });
+    let mask_0f = _mm512_set1_epi8(0x0F);
+
+    let mut acc_hi = unsafe { Hist16Acc512::new() };
+    let mut acc_lo = unsafe { Hist16Acc512::new() };
+    let mut or_vec = _mm512_setzero_si512();
+    let ptr = sample.as_ptr();
+    let mut i = 0usize;
+
+    while i + 64 <= n {
+        let v0 = unsafe { _mm512_loadu_si512(ptr.add(i).cast::<__m512i>()) };
+        let v1 = unsafe { _mm512_loadu_si512(ptr.add(i + lag).cast::<__m512i>()) };
+        let d = if is_sub {
+            _mm512_sub_epi8(v1, v0)
+        } else {
+            _mm512_xor_si512(v1, v0)
+        };
+        if !is_sub {
+            or_vec = _mm512_or_si512(or_vec, d);
+        }
+        let d_lo = _mm512_and_si512(d, mask_0f);
+        let d_hi = _mm512_and_si512(_mm512_srli_epi16(d, 4), mask_0f);
+        unsafe {
+            acc_lo.push_bw(d_lo, lut_lo, lut_hi);
+            acc_hi.push_bw(d_hi, lut_lo, lut_hi);
+        }
+        i += 64;
+    }
+
+    let mut hi = unsafe { acc_hi.finish_bw() };
+    let mut lo = unsafe { acc_lo.finish_bw() };
+    let mut any_msb = !is_sub && _mm512_movepi8_mask(or_vec) != 0;
+
+    for j in i..n {
+        let d = if is_sub {
+            sample[j + lag].wrapping_sub(sample[j])
+        } else {
+            let x = sample[j] ^ sample[j + lag];
+            if (x & 0x80) != 0 {
+                any_msb = true;
+            }
+            x
+        };
+        hi[(d >> 4) as usize] += 1;
+        lo[(d & 0x0F) as usize] += 1;
+    }
+
+    let h = (entropy_from_16(&hi, n) + entropy_from_16(&lo, n)).min(8.0);
+    (h, !is_sub && n >= 40 && !any_msb)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_nibble_stats_avx2(sample: &[u8], lag: usize, is_sub: bool) -> (f32, bool) {
+    use crate::entropy::simd_hist16::{Hist16Acc256, LUT_0_7_16, LUT_8_15_16};
+    use core::arch::x86_64::*;
+
+    let n = sample.len() - lag;
+    let lut_lo =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(LUT_0_7_16.as_ptr().cast()) });
+    let lut_hi =
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(LUT_8_15_16.as_ptr().cast()) });
+    let mask_0f = _mm256_set1_epi8(0x0F);
+
+    let mut acc_hi = unsafe { Hist16Acc256::new() };
+    let mut acc_lo = unsafe { Hist16Acc256::new() };
+    let mut or_vec = _mm256_setzero_si256();
+    let ptr = sample.as_ptr();
+    let mut i = 0usize;
+
+    while i + 32 <= n {
+        let v0 = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        let v1 = unsafe { _mm256_loadu_si256(ptr.add(i + lag).cast::<__m256i>()) };
+        let d = if is_sub {
+            _mm256_sub_epi8(v1, v0)
+        } else {
+            _mm256_xor_si256(v1, v0)
+        };
+        if !is_sub {
+            or_vec = _mm256_or_si256(or_vec, d);
+        }
+        let d_lo = _mm256_and_si256(d, mask_0f);
+        let d_hi = _mm256_and_si256(_mm256_srli_epi16(d, 4), mask_0f);
+        unsafe {
+            acc_lo.push(d_lo, lut_lo, lut_hi);
+            acc_hi.push(d_hi, lut_lo, lut_hi);
+        }
+        i += 32;
+    }
+
+    let mut hi = unsafe { acc_hi.finish() };
+    let mut lo = unsafe { acc_lo.finish() };
+    let mut any_msb = !is_sub && _mm256_movemask_epi8(or_vec) != 0;
+
+    for j in i..n {
+        let d = if is_sub {
+            sample[j + lag].wrapping_sub(sample[j])
+        } else {
+            let x = sample[j] ^ sample[j + lag];
+            if (x & 0x80) != 0 {
+                any_msb = true;
+            }
+            x
+        };
+        hi[(d >> 4) as usize] += 1;
+        lo[(d & 0x0F) as usize] += 1;
+    }
+
+    let h = (entropy_from_16(&hi, n) + entropy_from_16(&lo, n)).min(8.0);
+    (h, !is_sub && n >= 40 && !any_msb)
+}
+
 #[inline]
-fn lag_entropy_diagnostics(sample: &[u8], fallback_upper: f32) -> (f32, bool) {
+fn lag_entropy_diagnostics_with_level(
+    sample: &[u8],
+    fallback_upper: f32,
+    level: SimdLevel,
+) -> (f32, bool) {
     if sample.len() < 16 {
         return (fallback_upper, false);
     }
+    if fallback_upper < 0.25 {
+        return (0.0, false);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if level >= SimdLevel::Avx512Bw && sample.len() >= 72 {
+            if host_has_avx512_icelake() {
+                unsafe {
+                    let (sub1, _) = diff_nibble_stats_avx512_icelake(sample, 1, true);
+                    let (l1, z1) = diff_nibble_stats_avx512_icelake(sample, 1, false);
+                    let (l4, z4) = diff_nibble_stats_avx512_icelake(sample, 4, false);
+                    let (l8, z8) = diff_nibble_stats_avx512_icelake(sample, 8, false);
+                    return (sub1.min(l1).min(l4).min(l8), z1 || z4 || z8);
+                }
+            }
+            unsafe {
+                let (sub1, _) = diff_nibble_stats_avx512_bw(sample, 1, true);
+                let (l1, z1) = diff_nibble_stats_avx512_bw(sample, 1, false);
+                let (l4, z4) = diff_nibble_stats_avx512_bw(sample, 4, false);
+                let (l8, z8) = diff_nibble_stats_avx512_bw(sample, 8, false);
+                return (sub1.min(l1).min(l4).min(l8), z1 || z4 || z8);
+            }
+        }
+        if level >= SimdLevel::Avx2 && sample.len() >= 40 {
+            unsafe {
+                let (sub1, _) = diff_nibble_stats_avx2(sample, 1, true);
+                let (l1, z1) = diff_nibble_stats_avx2(sample, 1, false);
+                let (l4, z4) = diff_nibble_stats_avx2(sample, 4, false);
+                let (l8, z8) = diff_nibble_stats_avx2(sample, 8, false);
+                return (sub1.min(l1).min(l4).min(l8), z1 || z4 || z8);
+            }
+        }
+    }
+    let _ = level;
     let sub1 = sub_lag1_nibble_upper(sample);
     let (l1, z1) = xor_lag_stats(sample, 1);
     let (l4, z4) = xor_lag_stats(sample, 4);
@@ -1039,7 +1390,8 @@ pub fn probe_packet_entropy_with_level(
     let nibble_h_lo = entropy_from_16(&lo_cnt, len);
     let h0_lower_bound = nibble_h_hi.max(nibble_h_lo);
     let h0_upper_bound = (nibble_h_hi + nibble_h_lo).min(8.0);
-    let (min_xor_lag_h_upper, msb_cancelled) = lag_entropy_diagnostics(sample, h0_upper_bound);
+    let (min_xor_lag_h_upper, msb_cancelled) =
+        lag_entropy_diagnostics_with_level(sample, h0_upper_bound, level);
     let periodic_xor_7bit = msb_cancelled && (ascii_class_mask & ASCII_CLASS_HIGH_BIT) != 0;
 
     // Ensure non-zero tiny sample does not trigger HomogeneousFlood incorrectly for len == 1.
@@ -1121,8 +1473,12 @@ fn dispatch_popcount_ascii_nibbles(
     #[cfg(target_arch = "x86_64")]
     {
         if level >= SimdLevel::Avx512Bw && sample.len() >= 64 {
+            if host_has_avx512_icelake() {
+                // SAFETY: `host_has_avx512_icelake()` guarantees IceLake/Zen4 AVX-512 features.
+                return unsafe { popcount_ascii_nibbles_avx512_icelake(sample) };
+            }
             // SAFETY: `level` guarantees AVX-512F + AVX-512BW support.
-            return unsafe { popcount_ascii_nibbles_avx512(sample) };
+            return unsafe { popcount_ascii_nibbles_avx512_bw(sample) };
         }
         if level >= SimdLevel::Avx2 && sample.len() >= 32 {
             // SAFETY: `level` guarantees AVX2 support.

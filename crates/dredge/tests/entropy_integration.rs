@@ -1,7 +1,10 @@
-use dredge::entropy::{EntropyAccumulator, shannon_entropy, sync_structural_complexity};
+use dredge::entropy::{
+    EntropyAccumulator, shannon_entropy, sync_structural_complexity,
+    sync_structural_complexity_with_level,
+};
 use dredge::{
-    Block, Compiler, Database, ExprExt, MatchEvent, Pattern, PatternFlags, PatternId, ScanControl,
-    SomHorizon, Streaming, Vectored,
+    Arch, Block, Compiler, Database, ExprExt, MatchEvent, Pattern, PatternFlags, PatternId,
+    ScanControl, SimdLevel, SomHorizon, Streaming, Vectored, host_platform,
 };
 use dredge_syntax::ValidationError;
 
@@ -186,4 +189,76 @@ fn entropy_bounds_parity_block_stream_vectored_and_serde() {
         })
         .unwrap();
     assert_eq!(vec_hits, block_hits);
+}
+
+#[test]
+fn sync_complexity_caseless_swar_boundaries_and_isa_parity() {
+    let host = host_platform();
+    let mut levels = vec![SimdLevel::Scalar];
+    if host.arch == Arch::X86_64 {
+        for lvl in [
+            SimdLevel::Sse42,
+            SimdLevel::Avx2,
+            SimdLevel::Avx512Bw,
+            SimdLevel::Avx512Vbmi,
+        ] {
+            if lvl <= host.simd_level {
+                levels.push(lvl);
+            }
+        }
+    }
+
+    // Exercise exact SWAR case-fold boundary bytes: '@'(0x40), 'A'(0x41), 'Z'(0x5A), '['(0x5B), 0xC1.
+    let upper: Vec<u8> = b"@AZ[\\_\xC1HELLO_WORLD_TOKEN_1234567890_@AZ[\xC1!"
+        .iter()
+        .copied()
+        .cycle()
+        .take(4096)
+        .collect();
+    let lower: Vec<u8> = upper
+        .iter()
+        .map(|&b| if b.is_ascii_uppercase() { b + 32 } else { b })
+        .collect();
+    // Flip non-folding boundary bytes: '@' -> '`', '[' -> '{', 0xC1 -> 0xE1 must stay distinct!
+    let mut flipped = lower.clone();
+    for b in &mut flipped {
+        if *b == b'@' {
+            *b = b'`';
+        } else if *b == b'[' {
+            *b = b'{';
+        } else if *b == 0xC1 {
+            *b = 0xE1;
+        }
+    }
+
+    let r_upper_ci = sync_structural_complexity_with_level(&upper, true, SimdLevel::Scalar);
+    let r_lower_ci = sync_structural_complexity_with_level(&lower, true, SimdLevel::Scalar);
+    assert_eq!(r_upper_ci.first_anchor_hash, r_lower_ci.first_anchor_hash);
+    assert_eq!(
+        r_upper_ci.distinct_sync_anchors,
+        r_lower_ci.distinct_sync_anchors
+    );
+    assert_eq!(r_upper_ci.total_sync_anchors, r_lower_ci.total_sync_anchors);
+
+    let r_flipped_ci = sync_structural_complexity_with_level(&flipped, true, SimdLevel::Scalar);
+    assert_ne!(
+        r_upper_ci.first_anchor_hash, r_flipped_ci.first_anchor_hash,
+        "non-letter boundary bytes must NOT fold under caseless SWAR"
+    );
+
+    // Cross-ISA parity across random payload (triggers both exact <= 64 and HLL > 64 paths).
+    let rand_64k = make_random(65536, 0x0F1E_2D3C_4B5A_6978);
+    let base_rand = sync_structural_complexity_with_level(&rand_64k, false, SimdLevel::Scalar);
+    for &lvl in &levels {
+        assert_eq!(
+            sync_structural_complexity_with_level(&upper, true, lvl),
+            r_upper_ci,
+            "caseless parity lvl={lvl:?}"
+        );
+        assert_eq!(
+            sync_structural_complexity_with_level(&rand_64k, false, lvl),
+            base_rand,
+            "random 64K parity lvl={lvl:?}"
+        );
+    }
 }

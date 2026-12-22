@@ -310,7 +310,6 @@ impl EntropyAccumulator {
         baseline: &Self,
         level: SimdLevel,
     ) -> JsDivergenceReport {
-        let _ = level;
         if self.total_len == 0 || baseline.total_len == 0 {
             return JsDivergenceReport {
                 jsd: 0.0,
@@ -320,6 +319,33 @@ impl EntropyAccumulator {
                 top_surge_prob_delta: 0.0,
             };
         }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if self.total_len < (1u64 << 31) && baseline.total_len < (1u64 << 31) {
+                if level >= SimdLevel::Avx512Bw {
+                    return unsafe {
+                        js_divergence_avx512(
+                            &self.counts,
+                            self.total_len,
+                            &baseline.counts,
+                            baseline.total_len,
+                        )
+                    };
+                }
+                if level >= SimdLevel::Avx2 {
+                    return unsafe {
+                        js_divergence_avx2(
+                            &self.counts,
+                            self.total_len,
+                            &baseline.counts,
+                            baseline.total_len,
+                        )
+                    };
+                }
+            }
+        }
+        let _ = level;
 
         let inv_p = 1.0 / (self.total_len as f64);
         let inv_q = 1.0 / (baseline.total_len as f64);
@@ -362,6 +388,179 @@ impl EntropyAccumulator {
             top_surge_symbol: best_sym,
             top_surge_prob_delta: best_delta.max(0.0) as f32,
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn js_divergence_avx512(
+    p_counts: &[u32; 256],
+    p_total: u64,
+    q_counts: &[u32; 256],
+    q_total: u64,
+) -> JsDivergenceReport {
+    use crate::entropy::simd_hist16::fast_log2_ps_avx512;
+    use core::arch::x86_64::*;
+
+    let inv_p = _mm512_set1_ps(1.0 / (p_total as f32));
+    let inv_q = _mm512_set1_ps(1.0 / (q_total as f32));
+    let half = _mm512_set1_ps(0.5);
+    let zero_i = _mm512_setzero_si512();
+    let zero_f = _mm512_setzero_ps();
+    let one_f = _mm512_set1_ps(1.0);
+
+    let mut hp_v = zero_f;
+    let mut hq_v = zero_f;
+    let mut hm_v = zero_f;
+    let mut best_delta = 0.0f32;
+    let mut best_sym = 0u8;
+    let mut best_delta_v = zero_f;
+
+    let mut i = 0usize;
+    while i < 256 {
+        let cp = unsafe { _mm512_loadu_si512(p_counts.as_ptr().add(i).cast::<__m512i>()) };
+        let cq = unsafe { _mm512_loadu_si512(q_counts.as_ptr().add(i).cast::<__m512i>()) };
+        let any = _mm512_or_si512(cp, cq);
+        let m_any = _mm512_cmpgt_epi32_mask(any, zero_i);
+        if m_any != 0 {
+            let p = _mm512_mul_ps(_mm512_cvtepi32_ps(cp), inv_p);
+            let q = _mm512_mul_ps(_mm512_cvtepi32_ps(cq), inv_q);
+            let m = _mm512_mul_ps(_mm512_add_ps(p, q), half);
+
+            let mp = _mm512_cmpgt_epi32_mask(cp, zero_i);
+            if mp != 0 {
+                let lgp = unsafe { fast_log2_ps_avx512(_mm512_mask_blend_ps(mp, one_f, p)) };
+                hp_v = _mm512_mask_sub_ps(hp_v, mp, hp_v, _mm512_mul_ps(p, lgp));
+            }
+            let mq = _mm512_cmpgt_epi32_mask(cq, zero_i);
+            if mq != 0 {
+                let lgq = unsafe { fast_log2_ps_avx512(_mm512_mask_blend_ps(mq, one_f, q)) };
+                hq_v = _mm512_mask_sub_ps(hq_v, mq, hq_v, _mm512_mul_ps(q, lgq));
+            }
+            let lgm = unsafe { fast_log2_ps_avx512(_mm512_mask_blend_ps(m_any, one_f, m)) };
+            hm_v = _mm512_mask_sub_ps(hm_v, m_any, hm_v, _mm512_mul_ps(m, lgm));
+
+            let delta = _mm512_sub_ps(p, q);
+            let mut beat = _mm512_cmp_ps_mask(delta, best_delta_v, _CMP_GT_OQ);
+            if beat != 0 {
+                let mut dl = [0.0f32; 16];
+                unsafe { _mm512_storeu_ps(dl.as_mut_ptr(), delta) };
+                while beat != 0 {
+                    let lane = beat.trailing_zeros() as usize;
+                    let d = dl[lane];
+                    if d > best_delta {
+                        best_delta = d;
+                        best_sym = (i + lane) as u8;
+                    }
+                    beat &= beat - 1;
+                }
+                best_delta_v = _mm512_set1_ps(best_delta);
+            }
+        }
+        i += 16;
+    }
+
+    let h_p = _mm512_reduce_add_ps(hp_v);
+    let h_q = _mm512_reduce_add_ps(hq_v);
+    let h_m = _mm512_reduce_add_ps(hm_v);
+    let jsd = (h_m - 0.5 * (h_p + h_q)).clamp(0.0, 1.0);
+    JsDivergenceReport {
+        jsd,
+        current_h0: h_p.clamp(0.0, 8.0),
+        baseline_h0: h_q.clamp(0.0, 8.0),
+        top_surge_symbol: best_sym,
+        top_surge_prob_delta: best_delta.max(0.0),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn js_divergence_avx2(
+    p_counts: &[u32; 256],
+    p_total: u64,
+    q_counts: &[u32; 256],
+    q_total: u64,
+) -> JsDivergenceReport {
+    use crate::entropy::simd_hist16::fast_log2_ps_avx2;
+    use core::arch::x86_64::*;
+
+    let inv_p = _mm256_set1_ps(1.0 / (p_total as f32));
+    let inv_q = _mm256_set1_ps(1.0 / (q_total as f32));
+    let half = _mm256_set1_ps(0.5);
+    let zero_i = _mm256_setzero_si256();
+    let zero_f = _mm256_setzero_ps();
+    let one_f = _mm256_set1_ps(1.0);
+
+    let mut hp_v = zero_f;
+    let mut hq_v = zero_f;
+    let mut hm_v = zero_f;
+    let mut best_delta = 0.0f32;
+    let mut best_sym = 0u8;
+    let mut best_delta_v = zero_f;
+
+    let mut i = 0usize;
+    while i < 256 {
+        let cp = unsafe { _mm256_loadu_si256(p_counts.as_ptr().add(i).cast::<__m256i>()) };
+        let cq = unsafe { _mm256_loadu_si256(q_counts.as_ptr().add(i).cast::<__m256i>()) };
+        let any = _mm256_or_si256(cp, cq);
+        let m_any = _mm256_cmpgt_epi32(any, zero_i);
+        if _mm256_testz_si256(m_any, m_any) == 0 {
+            let m_any_ps = _mm256_castsi256_ps(m_any);
+            let p = _mm256_mul_ps(_mm256_cvtepi32_ps(cp), inv_p);
+            let q = _mm256_mul_ps(_mm256_cvtepi32_ps(cq), inv_q);
+            let m = _mm256_mul_ps(_mm256_add_ps(p, q), half);
+
+            let mp = _mm256_cmpgt_epi32(cp, zero_i);
+            if _mm256_testz_si256(mp, mp) == 0 {
+                let mp_ps = _mm256_castsi256_ps(mp);
+                let lgp = unsafe { fast_log2_ps_avx2(_mm256_blendv_ps(one_f, p, mp_ps)) };
+                hp_v = _mm256_sub_ps(hp_v, _mm256_and_ps(mp_ps, _mm256_mul_ps(p, lgp)));
+            }
+            let mq = _mm256_cmpgt_epi32(cq, zero_i);
+            if _mm256_testz_si256(mq, mq) == 0 {
+                let mq_ps = _mm256_castsi256_ps(mq);
+                let lgq = unsafe { fast_log2_ps_avx2(_mm256_blendv_ps(one_f, q, mq_ps)) };
+                hq_v = _mm256_sub_ps(hq_v, _mm256_and_ps(mq_ps, _mm256_mul_ps(q, lgq)));
+            }
+            let lgm = unsafe { fast_log2_ps_avx2(_mm256_blendv_ps(one_f, m, m_any_ps)) };
+            hm_v = _mm256_sub_ps(hm_v, _mm256_and_ps(m_any_ps, _mm256_mul_ps(m, lgm)));
+
+            let delta = _mm256_sub_ps(p, q);
+            let beat_v = _mm256_cmp_ps(delta, best_delta_v, _CMP_GT_OQ);
+            let mut beat = (_mm256_movemask_ps(beat_v) as u32) & 0xFF;
+            if beat != 0 {
+                let mut dl = [0.0f32; 8];
+                unsafe { _mm256_storeu_ps(dl.as_mut_ptr(), delta) };
+                while beat != 0 {
+                    let lane = beat.trailing_zeros() as usize;
+                    let d = dl[lane];
+                    if d > best_delta {
+                        best_delta = d;
+                        best_sym = (i + lane) as u8;
+                    }
+                    beat &= beat - 1;
+                }
+                best_delta_v = _mm256_set1_ps(best_delta);
+            }
+        }
+        i += 8;
+    }
+
+    let hsum = |v: __m256| -> f32 {
+        let mut l = [0.0f32; 8];
+        unsafe { _mm256_storeu_ps(l.as_mut_ptr(), v) };
+        (l[0] + l[1]) + (l[2] + l[3]) + (l[4] + l[5]) + (l[6] + l[7])
+    };
+    let h_p = hsum(hp_v);
+    let h_q = hsum(hq_v);
+    let h_m = hsum(hm_v);
+    let jsd = (h_m - 0.5 * (h_p + h_q)).clamp(0.0, 1.0);
+    JsDivergenceReport {
+        jsd,
+        current_h0: h_p.clamp(0.0, 8.0),
+        baseline_h0: h_q.clamp(0.0, 8.0),
+        top_surge_symbol: best_sym,
+        top_surge_prob_delta: best_delta.max(0.0),
     }
 }
 

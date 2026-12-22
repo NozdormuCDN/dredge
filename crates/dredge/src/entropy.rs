@@ -22,28 +22,17 @@ pub struct SyncComplexityReport {
     pub first_anchor_offset: u32,
 }
 
+/// 7-op branchless SWAR ASCII uppercase-to-lowercase fold (`A..=Z -> a..=z`).
+///
+/// Safe against inter-byte carry because `w7` clears every MSB before adding `0x3F` / `0x25`
+/// (`0x7F + 0x3F = 0xBE < 0x100`).
 #[inline(always)]
-const fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
-#[inline]
-fn fold_ascii_u64(mut w: u64) -> u64 {
-    let mut out = 0u64;
-    let mut shift = 0u32;
-    while shift < 64 {
-        let mut b = (w & 0xFF) as u8;
-        if b.is_ascii_uppercase() {
-            b += 32;
-        }
-        out |= u64::from(b) << shift;
-        w >>= 8;
-        shift += 8;
-    }
-    out
+const fn fold_ascii_u64(w: u64) -> u64 {
+    let w7 = w & 0x7F7F_7F7F_7F7F_7F7F;
+    let ascii = !w & 0x8080_8080_8080_8080;
+    let ge_a = w7.wrapping_add(0x3F3F_3F3F_3F3F_3F3F) & 0x8080_8080_8080_8080;
+    let gt_z = w7.wrapping_add(0x2525_2525_2525_2525) & 0x8080_8080_8080_8080;
+    w | ((ascii & ge_a & !gt_z) >> 2)
 }
 
 #[inline]
@@ -54,7 +43,79 @@ fn hash_sync_window_16(win: &[u8], caseless: bool) -> u64 {
         w0 = fold_ascii_u64(w0);
         w1 = fold_ascii_u64(w1);
     }
-    splitmix64(w0 ^ splitmix64(w1 ^ 0xA24B_AED4_963E_E407))
+    const K1: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K2: u64 = 0xBF58_476D_1CE4_E5B9;
+    let prod = u128::from(w0 ^ K1) * u128::from(w1 ^ K2);
+    let mut h = (prod as u64) ^ ((prod >> 64) as u64);
+    h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+#[repr(C, align(64))]
+struct AlignedExact64([u64; 64]);
+
+#[inline]
+fn exact_contains_u64(exact: &[u64; 64], len: usize, target: u64, level: SimdLevel) -> bool {
+    if len == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if level >= SimdLevel::Avx512Bw {
+            return unsafe { exact_contains_avx512(exact, len, target) };
+        }
+        if level >= SimdLevel::Avx2 {
+            return unsafe { exact_contains_avx2(exact, len, target) };
+        }
+    }
+    let _ = level;
+    for &k in &exact[..len] {
+        if k == target {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn exact_contains_avx512(exact: &[u64; 64], len: usize, target: u64) -> bool {
+    use core::arch::x86_64::*;
+    let vt = _mm512_set1_epi64(target as i64);
+    let p = exact.as_ptr();
+    let mut i = 0usize;
+    while i < len {
+        let v = unsafe { _mm512_load_si512(p.add(i).cast::<__m512i>()) };
+        let m = _mm512_cmpeq_epi64_mask(v, vt);
+        let rem = len - i;
+        let valid = if rem >= 8 { 0xFF } else { (1u8 << rem) - 1 };
+        if (m & valid) != 0 {
+            return true;
+        }
+        i += 8;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn exact_contains_avx2(exact: &[u64; 64], len: usize, target: u64) -> bool {
+    use core::arch::x86_64::*;
+    let vt = _mm256_set1_epi64x(target as i64);
+    let p = exact.as_ptr();
+    let mut i = 0usize;
+    while i < len {
+        let v = unsafe { _mm256_load_si256(p.add(i).cast::<__m256i>()) };
+        let eq = _mm256_cmpeq_epi64(v, vt);
+        let m = (_mm256_movemask_pd(_mm256_castsi256_pd(eq)) as u32) & 0x0F;
+        let rem = len - i;
+        let valid = if rem >= 4 { 0x0F } else { (1u32 << rem) - 1 };
+        if (m & valid) != 0 {
+            return true;
+        }
+        i += 4;
+    }
+    false
 }
 
 /// Estimates distinct-anchor structural complexity (`delta_tau`) over `data` by reusing
@@ -92,7 +153,7 @@ pub fn sync_structural_complexity_with_level(
     let mut first_anchor_offset = 0u32;
 
     // Exact tier for the first 64 distinct anchors (zero variance on small/medium packets).
-    let mut exact = [0u64; 64];
+    let mut exact = AlignedExact64([0u64; 64]);
     let mut exact_len = 0usize;
     let mut overflowed = false;
 
@@ -123,23 +184,19 @@ pub fn sync_structural_complexity_with_level(
 
             // Always feed HLL so transitioning past 64 distinct anchors is seamless.
             let bucket = (h >> 56) as usize;
+            let prev_rank = hll[bucket];
             let rem = (h << 8) | 0x80; // guarantee rank <= 57
             let rank = (rem.leading_zeros() as u8).saturating_add(1);
-            if rank > hll[bucket] {
+            if rank > prev_rank {
                 hll[bucket] = rank;
             }
 
             if !overflowed {
-                let mut seen = false;
-                for &k in &exact[..exact_len] {
-                    if k == h {
-                        seen = true;
-                        break;
-                    }
-                }
+                // `prev_rank == 0` guarantees no hash with this top-byte bucket was seen yet.
+                let seen = prev_rank != 0 && exact_contains_u64(&exact.0, exact_len, h, level);
                 if !seen {
-                    if exact_len < exact.len() {
-                        exact[exact_len] = h;
+                    if exact_len < exact.0.len() {
+                        exact.0[exact_len] = h;
                         exact_len += 1;
                     } else {
                         overflowed = true;

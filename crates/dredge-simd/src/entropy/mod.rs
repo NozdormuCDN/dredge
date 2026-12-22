@@ -4,6 +4,7 @@ pub mod accumulator;
 pub mod math;
 pub mod probe;
 pub mod profile;
+pub(crate) mod simd_hist16;
 pub mod sliding;
 
 pub use accumulator::{

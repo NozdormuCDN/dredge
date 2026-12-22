@@ -86,11 +86,13 @@ fn detect_host_platform() -> Platform {
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("avx512vl")
             && std::arch::is_x86_feature_detected!("avx512vbmi")
+            && std::arch::is_x86_feature_detected!("popcnt")
         {
             SimdLevel::Avx512Vbmi
         } else if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("popcnt")
         {
             SimdLevel::Avx512Bw
         } else if std::arch::is_x86_feature_detected!("avx2")
@@ -99,7 +101,9 @@ fn detect_host_platform() -> Platform {
             && std::arch::is_x86_feature_detected!("popcnt")
         {
             SimdLevel::Avx2
-        } else if std::arch::is_x86_feature_detected!("sse4.2") {
+        } else if std::arch::is_x86_feature_detected!("sse4.2")
+            && std::arch::is_x86_feature_detected!("popcnt")
+        {
             SimdLevel::Sse42
         } else {
             SimdLevel::Scalar
@@ -130,4 +134,29 @@ fn detect_host_platform() -> Platform {
 pub fn host_platform() -> Platform {
     static HOST: OnceLock<Platform> = OnceLock::new();
     *HOST.get_or_init(detect_host_platform)
+}
+
+/// Returns `true` when the host CPU supports the full AVX-512 IceLake / Zen4 entropy
+/// feature set (`avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`, `avx512vbmi`,
+/// `avx512bitalg`, and `avx512vpopcntdq`).
+#[inline]
+pub fn host_has_avx512_icelake() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_ICELAKE: OnceLock<bool> = OnceLock::new();
+        *HAS_ICELAKE.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512cd")
+                && std::arch::is_x86_feature_detected!("avx512vbmi")
+                && std::arch::is_x86_feature_detected!("avx512bitalg")
+                && std::arch::is_x86_feature_detected!("avx512vpopcntdq")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }

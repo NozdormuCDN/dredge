@@ -138,11 +138,33 @@ const fn build_term_q24_small() -> [u64; 257] {
     t
 }
 
+const fn build_delta_c_log2_c_64() -> [f32; 64] {
+    let mut t = [0.0f32; 64];
+    let mut m = 1usize;
+    while m < 64 {
+        let a = ((m + 1) as f64) * const_log2_f64((m + 1) as f64);
+        let b = (m as f64) * const_log2_f64(m as f64);
+        t[m] = (a - b) as f32;
+        m += 1;
+    }
+    t
+}
+
 /// Precomputed `log2(n)` for `0..=256` (`0 -> 0.0`).
 pub const LOG2_SMALL: [f32; 257] = build_log2_small();
 
 /// Precomputed `c * log2(c)` for `0..=256` (`0, 1 -> 0.0`).
 pub const C_LOG2_C_SMALL: [f32; 257] = build_c_log2_c_small();
+
+/// Precomputed first-difference `(m + 1) * log2(m + 1) - m * log2(m)` for `m in 0..64`
+/// (`[0] = 0.0`), used by branchless AVX-512CD conflict-count short Shannon entropy.
+pub const DELTA_C_LOG2_C_64: [f32; 64] = build_delta_c_log2_c_64();
+
+/// Shared `atanh` series coefficients for scalar and SIMD `log2(x)` (`x in [sqrt(1/2), sqrt(2)]`).
+pub const LOG2_ATANH_C1: f32 = 2.0 * INV_LN2_F32;
+pub const LOG2_ATANH_C3: f32 = (2.0 / 3.0) * INV_LN2_F32;
+pub const LOG2_ATANH_C5: f32 = (2.0 / 5.0) * INV_LN2_F32;
+pub const LOG2_ATANH_C7: f32 = (2.0 / 7.0) * INV_LN2_F32;
 
 /// Precomputed `H_{n-1} / ln(2)` for `0..=256` (`0, 1 -> 0.0`).
 pub const HARMONIC_DIV_LN2_SMALL: [f32; 257] = build_harmonic_div_ln2_small();
@@ -169,13 +191,9 @@ pub fn fast_log2_f32(x: f32) -> f32 {
     }
     let u = (m - 1.0) / (m + 1.0);
     let u2 = u * u;
-    const C1: f32 = 2.0 * INV_LN2_F32;
-    const C3: f32 = (2.0 / 3.0) * INV_LN2_F32;
-    const C5: f32 = (2.0 / 5.0) * INV_LN2_F32;
-    const C7: f32 = (2.0 / 7.0) * INV_LN2_F32;
-    let poly = C7.mul_add(u2, C5);
-    let poly = poly.mul_add(u2, C3);
-    let poly = poly.mul_add(u2, C1);
+    let poly = LOG2_ATANH_C7.mul_add(u2, LOG2_ATANH_C5);
+    let poly = poly.mul_add(u2, LOG2_ATANH_C3);
+    let poly = poly.mul_add(u2, LOG2_ATANH_C1);
     u.mul_add(poly, exp as f32)
 }
 

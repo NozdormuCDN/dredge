@@ -444,3 +444,182 @@ fn accumulator_jsd_cvm_and_replay_detector() {
         ReplayVerdict::CrossFlowCollision { hit_count: 2 }
     );
 }
+
+#[test]
+fn vector_phase2_cross_isa_parity_and_boundaries() {
+    let levels = available_levels();
+    let master = make_pseudo_random(65536 + 16, 0x2468_ACE0_1357_9BDF);
+
+    // Exhaustive 1..=64 plus 72, 128, 511, 512, 513, 4096, 65536.
+    let mut lengths: Vec<usize> = (1..=64).collect();
+    lengths.extend_from_slice(&[72, 128, 511, 512, 513, 4096, 65536]);
+
+    for &len in &lengths {
+        let slice = &master[..len];
+        for caseless in [false, true] {
+            let exp_h0 = ref_shannon_f64(slice, caseless) as f32;
+            let base_prof = entropy_profile_with_level(slice, caseless, SimdLevel::Scalar);
+            for &lvl in &levels {
+                let got_h0 = shannon_entropy_with_level(slice, caseless, lvl);
+                assert!(
+                    (got_h0 - exp_h0).abs() < 1e-5,
+                    "shannon len={len} caseless={caseless} lvl={lvl:?}: {got_h0} vs {exp_h0}"
+                );
+                let prof = entropy_profile_with_level(slice, caseless, lvl);
+                assert!(
+                    (prof.shannon_h0 - base_prof.shannon_h0).abs() < 1e-5,
+                    "prof.shannon_h0 len={len} caseless={caseless} lvl={lvl:?}"
+                );
+                assert!(
+                    (prof.class_cond_h1 - base_prof.class_cond_h1).abs() < 1e-5,
+                    "class_cond_h1 len={len} caseless={caseless} lvl={lvl:?}: {} vs {}",
+                    prof.class_cond_h1,
+                    base_prof.class_cond_h1
+                );
+                assert!(
+                    (prof.collision_h2 - base_prof.collision_h2).abs() < 1e-5,
+                    "collision_h2 len={len} caseless={caseless} lvl={lvl:?}"
+                );
+                assert!(
+                    (prof.min_entropy_hinf - base_prof.min_entropy_hinf).abs() < 1e-5,
+                    "min_entropy_hinf len={len} caseless={caseless} lvl={lvl:?}"
+                );
+                assert_eq!(prof.unique_bytes, base_prof.unique_bytes);
+                assert_eq!(prof.ascii_class_mask, base_prof.ascii_class_mask);
+            }
+        }
+
+        // Exact packet probe parity across ISA levels (including lag diagnostics & ASCII class mask).
+        let base_probe = probe_packet_entropy_with_level(slice, 0, len, SimdLevel::Scalar);
+        for &lvl in &levels {
+            let p = probe_packet_entropy_with_level(slice, 0, len, lvl);
+            assert_eq!(
+                p.probe_class, base_probe.probe_class,
+                "len={len} lvl={lvl:?}"
+            );
+            assert_eq!(
+                p.ascii_class_mask, base_probe.ascii_class_mask,
+                "ascii_class_mask len={len} lvl={lvl:?}"
+            );
+            assert_eq!(p.ascii_prefix_len, base_probe.ascii_prefix_len);
+            assert_eq!(p.max_ascii_run, base_probe.max_ascii_run);
+            assert!((p.bits_per_byte - base_probe.bits_per_byte).abs() < 1e-5);
+            assert!((p.nibble_h_hi - base_probe.nibble_h_hi).abs() < 1e-5);
+            assert!((p.nibble_h_lo - base_probe.nibble_h_lo).abs() < 1e-5);
+            assert!(
+                (p.min_xor_lag_h_upper - base_probe.min_xor_lag_h_upper).abs() < 1e-5,
+                "min_xor_lag len={len} lvl={lvl:?}: {} vs {}",
+                p.min_xor_lag_h_upper,
+                base_probe.min_xor_lag_h_upper
+            );
+        }
+    }
+
+    // Exhaustive single-byte ASCII class mask verification for all 256 byte values.
+    for b in 0..=255u8 {
+        let buf = [b; 128];
+        let base_p = probe_packet_entropy_with_level(&buf, 0, 128, SimdLevel::Scalar);
+        for &lvl in &levels {
+            let p = probe_packet_entropy_with_level(&buf, 0, 128, lvl);
+            assert_eq!(
+                p.ascii_class_mask, base_p.ascii_class_mask,
+                "byte 0x{b:02X} lvl={lvl:?}"
+            );
+            assert!((p.bits_per_byte - base_p.bits_per_byte).abs() < 1e-5);
+        }
+    }
+
+    // Period-W sliding windows (`out_b == in_b` everywhere -> exercises SIMD sparse skip!).
+    let unit: Vec<u8> = b"AbCdEf0123456789!@#$%^&*()_+-={}[]|:;<>,.?/~`\\\"".to_vec();
+    let periodic: Vec<u8> = unit.iter().copied().cycle().take(4096).collect();
+    for caseless in [false, true] {
+        let w = unit.len();
+        let base_rep =
+            sliding_entropy_extrema_with_level(&periodic, w, caseless, SimdLevel::Scalar).unwrap();
+        for &lvl in &levels {
+            let rep = sliding_entropy_extrema_with_level(&periodic, w, caseless, lvl).unwrap();
+            assert!((rep.min_h0 - base_rep.min_h0).abs() < 1e-5);
+            assert!((rep.max_h0 - base_rep.max_h0).abs() < 1e-5);
+            assert_eq!(rep.min_offset, base_rep.min_offset);
+            assert_eq!(rep.max_offset, base_rep.max_offset);
+            assert_eq!(
+                find_window_entropy_above_with_level(&periodic, w, 7.5, caseless, lvl),
+                find_window_entropy_above_with_level(
+                    &periodic,
+                    w,
+                    7.5,
+                    caseless,
+                    SimdLevel::Scalar
+                )
+            );
+            assert_eq!(
+                find_window_entropy_below_with_level(&periodic, w, 1.0, caseless, lvl),
+                find_window_entropy_below_with_level(
+                    &periodic,
+                    w,
+                    1.0,
+                    caseless,
+                    SimdLevel::Scalar
+                )
+            );
+        }
+    }
+
+    // Mixed sliding-window parity (both `<= 256` stack path and `> 256` heap path).
+    let mixed = &master[..2048];
+    for w in [32usize, 128, 256, 300] {
+        for caseless in [false, true] {
+            let base_rep =
+                sliding_entropy_extrema_with_level(mixed, w, caseless, SimdLevel::Scalar).unwrap();
+            let base_ab =
+                find_window_entropy_above_with_level(mixed, w, 6.0, caseless, SimdLevel::Scalar);
+            let base_bl =
+                find_window_entropy_below_with_level(mixed, w, 7.8, caseless, SimdLevel::Scalar);
+            for &lvl in &levels {
+                let rep = sliding_entropy_extrema_with_level(mixed, w, caseless, lvl).unwrap();
+                assert!((rep.min_h0 - base_rep.min_h0).abs() < 1e-5);
+                assert!((rep.max_h0 - base_rep.max_h0).abs() < 1e-5);
+                assert_eq!(rep.min_offset, base_rep.min_offset);
+                assert_eq!(rep.max_offset, base_rep.max_offset);
+
+                let ab = find_window_entropy_above_with_level(mixed, w, 6.0, caseless, lvl);
+                assert_eq!(ab.map(|x| x.0), base_ab.map(|x| x.0));
+                let bl = find_window_entropy_below_with_level(mixed, w, 7.8, caseless, lvl);
+                assert_eq!(bl.map(|x| x.0), base_bl.map(|x| x.0));
+            }
+        }
+    }
+
+    // JSD cross-ISA parity and smallest-index tie-break verification.
+    let mut acc_a = EntropyAccumulator::new();
+    let mut acc_b = EntropyAccumulator::new();
+    acc_a.update(&master[..4096], false);
+    acc_b.update(&master[4096..8192], false);
+    let base_jsd = acc_a.js_divergence_with_level(&acc_b, SimdLevel::Scalar);
+    for &lvl in &levels {
+        let got = acc_a.js_divergence_with_level(&acc_b, lvl);
+        assert!(
+            (got.jsd - base_jsd.jsd).abs() < 1e-5,
+            "jsd lvl={lvl:?}: {} vs {}",
+            got.jsd,
+            base_jsd.jsd
+        );
+        assert!((got.current_h0 - base_jsd.current_h0).abs() < 1e-5);
+        assert!((got.baseline_h0 - base_jsd.baseline_h0).abs() < 1e-5);
+        assert_eq!(got.top_surge_symbol, base_jsd.top_surge_symbol);
+        assert!((got.top_surge_prob_delta - base_jsd.top_surge_prob_delta).abs() < 1e-5);
+    }
+
+    let mut tie_p = EntropyAccumulator::new();
+    let mut tie_q = EntropyAccumulator::new();
+    tie_p.record_symbol_n(10, 50);
+    tie_p.record_symbol_n(20, 50);
+    tie_q.record_symbol_n(30, 100);
+    for &lvl in &levels {
+        let r = tie_p.js_divergence_with_level(&tie_q, lvl);
+        assert_eq!(
+            r.top_surge_symbol, 10,
+            "tie-break must choose smallest index"
+        );
+    }
+}

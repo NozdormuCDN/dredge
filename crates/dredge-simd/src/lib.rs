@@ -11,7 +11,7 @@ pub mod vermicelli;
 
 pub use flood::detect_flood_end;
 pub use packed_pair::PackedPairMask;
-pub use platform::{Arch, Platform, SimdLevel, host_platform};
+pub use platform::{Arch, Platform, SimdLevel, host_has_avx512_icelake, host_platform};
 pub use rarity::{BYTE_RANK, byte_rank, select_rare_pair};
 pub use shufti::ShuftiMask;
 pub use truffle::TruffleMask;

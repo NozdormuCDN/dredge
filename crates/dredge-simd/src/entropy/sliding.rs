@@ -45,6 +45,44 @@ fn h0_threshold_to_sum_q24_max(threshold_h0: f32, window: usize, log2_w: f64) ->
     (log2_w - f64::from(threshold_h0)) * (window as f64) * Q24_SCALE_F64
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn window_diff_mask_avx512(data: &[u8], pos: usize, window: usize, caseless: bool) -> u64 {
+    use crate::entropy::simd_hist16::fold_ascii_avx512;
+    use core::arch::x86_64::*;
+    let p = data.as_ptr();
+    let mut vo = unsafe { _mm512_loadu_si512(p.add(pos).cast::<__m512i>()) };
+    let mut vi = unsafe { _mm512_loadu_si512(p.add(pos + window).cast::<__m512i>()) };
+    if caseless {
+        let gt_a_sub1 = _mm512_set1_epi8((b'A' - 1) as i8);
+        let lt_z_add1 = _mm512_set1_epi8((b'Z' + 1) as i8);
+        let bit32 = _mm512_set1_epi8(0x20);
+        vo = unsafe { fold_ascii_avx512(vo, gt_a_sub1, lt_z_add1, bit32) };
+        vi = unsafe { fold_ascii_avx512(vi, gt_a_sub1, lt_z_add1, bit32) };
+    }
+    _mm512_cmpneq_epi8_mask(vo, vi)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn window_diff_mask_avx2(data: &[u8], pos: usize, window: usize, caseless: bool) -> u32 {
+    use crate::entropy::simd_hist16::fold_ascii_avx2;
+    use core::arch::x86_64::*;
+    let p = data.as_ptr();
+    let mut vo = unsafe { _mm256_loadu_si256(p.add(pos).cast::<__m256i>()) };
+    let mut vi = unsafe { _mm256_loadu_si256(p.add(pos + window).cast::<__m256i>()) };
+    if caseless {
+        let gt_a_sub1 = _mm256_set1_epi8((b'A' - 1) as i8);
+        let lt_z_add1 = _mm256_set1_epi8((b'Z' + 1) as i8);
+        let bit32 = _mm256_set1_epi8(0x20);
+        vo = unsafe { fold_ascii_avx2(vo, gt_a_sub1, lt_z_add1, bit32) };
+        vi = unsafe { fold_ascii_avx2(vi, gt_a_sub1, lt_z_add1, bit32) };
+    }
+    !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(vo, vi)) as u32)
+}
+
 /// Computes minimum and maximum sliding-window Shannon entropy across `data`.
 ///
 /// Returns `None` if `window == 0` or `window > 4096`. If `data.len() <= window`, returns a
@@ -84,17 +122,24 @@ pub fn sliding_entropy_extrema_with_level(
     let log2_w = fast_log2_f64(window as f64);
     let inv_w_q24 = 1.0 / ((window as f64) * Q24_SCALE_F64);
 
-    // Small-window stack table path (`<= 256` needs zero heap allocation).
+    // Small-window fixed `[i64; 256]` stack table path (`<= 256` needs zero heap allocation).
     let mut stack_delta = [0i64; 256];
     let heap_delta;
     let delta: &[i64] = if window <= 256 {
         for c in 0..window {
             stack_delta[c] = TERM_Q24_SMALL[c + 1] as i64 - TERM_Q24_SMALL[c] as i64;
         }
-        &stack_delta[..window]
+        &stack_delta[..]
     } else {
         heap_delta = build_delta_q24(window);
         &heap_delta
+    };
+    let delta_idx = |c: usize| -> i64 {
+        if window <= 256 {
+            delta[c & 0xFF]
+        } else {
+            delta[c]
+        }
     };
 
     let mut counts = [0u16; 256];
@@ -104,14 +149,14 @@ pub fn sliding_entropy_extrema_with_level(
         for &raw in &data[..window] {
             let b = fold_ascii_byte(raw) as usize;
             let c = counts[b] as usize;
-            sum_q24 = (sum_q24 as i64 + delta[c]) as u64;
+            sum_q24 = (sum_q24 as i64 + delta_idx(c)) as u64;
             counts[b] += 1;
         }
     } else {
         for &raw in &data[..window] {
             let b = raw as usize;
             let c = counts[b] as usize;
-            sum_q24 = (sum_q24 as i64 + delta[c]) as u64;
+            sum_q24 = (sum_q24 as i64 + delta_idx(c)) as u64;
             counts[b] += 1;
         }
     }
@@ -123,6 +168,78 @@ pub fn sliding_entropy_extrema_with_level(
 
     let mut pos = 0usize;
     let last_start = data.len() - window;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if level >= SimdLevel::Avx512Bw {
+            while pos + 64 <= last_start {
+                let mut diff = unsafe { window_diff_mask_avx512(data, pos, window, caseless) };
+                while diff != 0 {
+                    let bit = diff.trailing_zeros() as usize;
+                    diff &= diff - 1;
+                    let step_pos = pos + bit + 1;
+                    let out_b = if caseless {
+                        fold_ascii_byte(data[pos + bit])
+                    } else {
+                        data[pos + bit]
+                    };
+                    let in_b = if caseless {
+                        fold_ascii_byte(data[pos + bit + window])
+                    } else {
+                        data[pos + bit + window]
+                    };
+                    let oc = counts[out_b as usize] as usize - 1;
+                    counts[out_b as usize] = oc as u16;
+                    let ic = counts[in_b as usize] as usize;
+                    counts[in_b as usize] = (ic + 1) as u16;
+                    sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
+                    if sum_q24 < min_sum_q24 {
+                        min_sum_q24 = sum_q24;
+                        max_offset = step_pos;
+                    }
+                    if sum_q24 > max_sum_q24 {
+                        max_sum_q24 = sum_q24;
+                        min_offset = step_pos;
+                    }
+                }
+                pos += 64;
+            }
+        } else if level >= SimdLevel::Avx2 {
+            while pos + 32 <= last_start {
+                let mut diff = unsafe { window_diff_mask_avx2(data, pos, window, caseless) };
+                while diff != 0 {
+                    let bit = diff.trailing_zeros() as usize;
+                    diff &= diff - 1;
+                    let step_pos = pos + bit + 1;
+                    let out_b = if caseless {
+                        fold_ascii_byte(data[pos + bit])
+                    } else {
+                        data[pos + bit]
+                    };
+                    let in_b = if caseless {
+                        fold_ascii_byte(data[pos + bit + window])
+                    } else {
+                        data[pos + bit + window]
+                    };
+                    let oc = counts[out_b as usize] as usize - 1;
+                    counts[out_b as usize] = oc as u16;
+                    let ic = counts[in_b as usize] as usize;
+                    counts[in_b as usize] = (ic + 1) as u16;
+                    sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
+                    if sum_q24 < min_sum_q24 {
+                        min_sum_q24 = sum_q24;
+                        max_offset = step_pos;
+                    }
+                    if sum_q24 > max_sum_q24 {
+                        max_sum_q24 = sum_q24;
+                        min_offset = step_pos;
+                    }
+                }
+                pos += 32;
+            }
+        }
+    }
+
     while pos < last_start {
         let out_raw = data[pos];
         let in_raw = data[pos + window];
@@ -143,7 +260,7 @@ pub fn sliding_entropy_extrema_with_level(
             counts[out_b as usize] = oc as u16;
             let ic = counts[in_b as usize] as usize;
             counts[in_b as usize] = (ic + 1) as u16;
-            sum_q24 = (sum_q24 as i64 - delta[oc] + delta[ic]) as u64;
+            sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
 
             if sum_q24 < min_sum_q24 {
                 min_sum_q24 = sum_q24;
@@ -221,10 +338,17 @@ pub fn find_window_entropy_above_with_level(
         for c in 0..window {
             stack_delta[c] = TERM_Q24_SMALL[c + 1] as i64 - TERM_Q24_SMALL[c] as i64;
         }
-        &stack_delta[..window]
+        &stack_delta[..]
     } else {
         heap_delta = build_delta_q24(window);
         &heap_delta
+    };
+    let delta_idx = |c: usize| -> i64 {
+        if window <= 256 {
+            delta[c & 0xFF]
+        } else {
+            delta[c]
+        }
     };
 
     let mut counts = [0u16; 256];
@@ -236,7 +360,7 @@ pub fn find_window_entropy_above_with_level(
             raw as usize
         };
         let c = counts[b] as usize;
-        sum_q24 = (sum_q24 as i64 + delta[c]) as u64;
+        sum_q24 = (sum_q24 as i64 + delta_idx(c)) as u64;
         counts[b] += 1;
     }
 
@@ -249,6 +373,74 @@ pub fn find_window_entropy_above_with_level(
 
     let mut pos = 0usize;
     let last_start = data.len() - window;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if level >= SimdLevel::Avx512Bw {
+            while pos + 64 <= last_start {
+                let mut diff = unsafe { window_diff_mask_avx512(data, pos, window, caseless) };
+                while diff != 0 {
+                    let bit = diff.trailing_zeros() as usize;
+                    diff &= diff - 1;
+                    let step_pos = pos + bit + 1;
+                    let out_b = if caseless {
+                        fold_ascii_byte(data[pos + bit])
+                    } else {
+                        data[pos + bit]
+                    };
+                    let in_b = if caseless {
+                        fold_ascii_byte(data[pos + bit + window])
+                    } else {
+                        data[pos + bit + window]
+                    };
+                    let oc = counts[out_b as usize] as usize - 1;
+                    counts[out_b as usize] = oc as u16;
+                    let ic = counts[in_b as usize] as usize;
+                    counts[in_b as usize] = (ic + 1) as u16;
+                    sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
+                    if (sum_q24 as f64) < max_allowed_f {
+                        let h = sum_q24_to_h0(sum_q24, log2_w, inv_w_q24);
+                        if h > threshold_h0 {
+                            return Some((step_pos, h));
+                        }
+                    }
+                }
+                pos += 64;
+            }
+        } else if level >= SimdLevel::Avx2 {
+            while pos + 32 <= last_start {
+                let mut diff = unsafe { window_diff_mask_avx2(data, pos, window, caseless) };
+                while diff != 0 {
+                    let bit = diff.trailing_zeros() as usize;
+                    diff &= diff - 1;
+                    let step_pos = pos + bit + 1;
+                    let out_b = if caseless {
+                        fold_ascii_byte(data[pos + bit])
+                    } else {
+                        data[pos + bit]
+                    };
+                    let in_b = if caseless {
+                        fold_ascii_byte(data[pos + bit + window])
+                    } else {
+                        data[pos + bit + window]
+                    };
+                    let oc = counts[out_b as usize] as usize - 1;
+                    counts[out_b as usize] = oc as u16;
+                    let ic = counts[in_b as usize] as usize;
+                    counts[in_b as usize] = (ic + 1) as u16;
+                    sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
+                    if (sum_q24 as f64) < max_allowed_f {
+                        let h = sum_q24_to_h0(sum_q24, log2_w, inv_w_q24);
+                        if h > threshold_h0 {
+                            return Some((step_pos, h));
+                        }
+                    }
+                }
+                pos += 32;
+            }
+        }
+    }
+
     while pos < last_start {
         let out_b = if caseless {
             fold_ascii_byte(data[pos])
@@ -267,7 +459,7 @@ pub fn find_window_entropy_above_with_level(
             counts[out_b as usize] = oc as u16;
             let ic = counts[in_b as usize] as usize;
             counts[in_b as usize] = (ic + 1) as u16;
-            sum_q24 = (sum_q24 as i64 - delta[oc] + delta[ic]) as u64;
+            sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
             if (sum_q24 as f64) < max_allowed_f {
                 let h = sum_q24_to_h0(sum_q24, log2_w, inv_w_q24);
                 if h > threshold_h0 {
@@ -332,10 +524,17 @@ pub fn find_window_entropy_below_with_level(
         for c in 0..window {
             stack_delta[c] = TERM_Q24_SMALL[c + 1] as i64 - TERM_Q24_SMALL[c] as i64;
         }
-        &stack_delta[..window]
+        &stack_delta[..]
     } else {
         heap_delta = build_delta_q24(window);
         &heap_delta
+    };
+    let delta_idx = |c: usize| -> i64 {
+        if window <= 256 {
+            delta[c & 0xFF]
+        } else {
+            delta[c]
+        }
     };
 
     let mut counts = [0u16; 256];
@@ -347,7 +546,7 @@ pub fn find_window_entropy_below_with_level(
             raw as usize
         };
         let c = counts[b] as usize;
-        sum_q24 = (sum_q24 as i64 + delta[c]) as u64;
+        sum_q24 = (sum_q24 as i64 + delta_idx(c)) as u64;
         counts[b] += 1;
     }
 
@@ -360,6 +559,74 @@ pub fn find_window_entropy_below_with_level(
 
     let mut pos = 0usize;
     let last_start = data.len() - window;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if level >= SimdLevel::Avx512Bw {
+            while pos + 64 <= last_start {
+                let mut diff = unsafe { window_diff_mask_avx512(data, pos, window, caseless) };
+                while diff != 0 {
+                    let bit = diff.trailing_zeros() as usize;
+                    diff &= diff - 1;
+                    let step_pos = pos + bit + 1;
+                    let out_b = if caseless {
+                        fold_ascii_byte(data[pos + bit])
+                    } else {
+                        data[pos + bit]
+                    };
+                    let in_b = if caseless {
+                        fold_ascii_byte(data[pos + bit + window])
+                    } else {
+                        data[pos + bit + window]
+                    };
+                    let oc = counts[out_b as usize] as usize - 1;
+                    counts[out_b as usize] = oc as u16;
+                    let ic = counts[in_b as usize] as usize;
+                    counts[in_b as usize] = (ic + 1) as u16;
+                    sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
+                    if (sum_q24 as f64) > min_required_f {
+                        let h = sum_q24_to_h0(sum_q24, log2_w, inv_w_q24);
+                        if h < threshold_h0 {
+                            return Some((step_pos, h));
+                        }
+                    }
+                }
+                pos += 64;
+            }
+        } else if level >= SimdLevel::Avx2 {
+            while pos + 32 <= last_start {
+                let mut diff = unsafe { window_diff_mask_avx2(data, pos, window, caseless) };
+                while diff != 0 {
+                    let bit = diff.trailing_zeros() as usize;
+                    diff &= diff - 1;
+                    let step_pos = pos + bit + 1;
+                    let out_b = if caseless {
+                        fold_ascii_byte(data[pos + bit])
+                    } else {
+                        data[pos + bit]
+                    };
+                    let in_b = if caseless {
+                        fold_ascii_byte(data[pos + bit + window])
+                    } else {
+                        data[pos + bit + window]
+                    };
+                    let oc = counts[out_b as usize] as usize - 1;
+                    counts[out_b as usize] = oc as u16;
+                    let ic = counts[in_b as usize] as usize;
+                    counts[in_b as usize] = (ic + 1) as u16;
+                    sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
+                    if (sum_q24 as f64) > min_required_f {
+                        let h = sum_q24_to_h0(sum_q24, log2_w, inv_w_q24);
+                        if h < threshold_h0 {
+                            return Some((step_pos, h));
+                        }
+                    }
+                }
+                pos += 32;
+            }
+        }
+    }
+
     while pos < last_start {
         let out_b = if caseless {
             fold_ascii_byte(data[pos])
@@ -378,7 +645,7 @@ pub fn find_window_entropy_below_with_level(
             counts[out_b as usize] = oc as u16;
             let ic = counts[in_b as usize] as usize;
             counts[in_b as usize] = (ic + 1) as u16;
-            sum_q24 = (sum_q24 as i64 - delta[oc] + delta[ic]) as u64;
+            sum_q24 = (sum_q24 as i64 - delta_idx(oc) + delta_idx(ic)) as u64;
             if (sum_q24 as f64) > min_required_f {
                 let h = sum_q24_to_h0(sum_q24, log2_w, inv_w_q24);
                 if h < threshold_h0 {
