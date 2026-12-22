@@ -5,10 +5,24 @@
 
 use crate::entropy::math::fold_ascii_byte;
 #[cfg(target_arch = "x86_64")]
-use crate::entropy::math::{LOG2_ATANH_C1, LOG2_ATANH_C3, LOG2_ATANH_C5, LOG2_ATANH_C7};
+use crate::entropy::math::{
+    C_LOG2_C_SMALL, LOG2_ATANH_C1, LOG2_ATANH_C3, LOG2_ATANH_C5, LOG2_ATANH_C7, fast_log2_u32,
+};
 use crate::platform::SimdLevel;
 #[cfg(target_arch = "x86_64")]
-use crate::platform::host_has_avx512_icelake;
+use crate::platform::{effective_simd_level, host_has_avx512_gfni, host_has_avx512_icelake};
+
+/// Identity-bit transposition basis for `VGF2P8AFFINEQB` (`x = basis, a = plane`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) const GFNI_TRANSPOSE_BASIS: i64 = 0x8040_2010_0804_0201u64 as i64;
+
+/// `VPERMB` index table grouping byte `j` from each of the 8 qwords into qword `j`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const TRANSPOSE_QWORD_IDX: [u8; 64] = [
+    0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57, 2, 10, 18, 26, 34, 42, 50, 58, 3,
+    11, 19, 27, 35, 43, 51, 59, 4, 12, 20, 28, 36, 44, 52, 60, 5, 13, 21, 29, 37, 45, 53, 61, 6,
+    14, 22, 30, 38, 46, 54, 62, 7, 15, 23, 31, 39, 47, 55, 63,
+];
 
 /// One-hot LUT mapping `0..=7 -> 1 << v`, `8..=15 -> 0`.
 ///
@@ -103,7 +117,7 @@ pub(crate) unsafe fn fast_log2_ps_avx2(
 // ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512bitalg")]
+#[target_feature(enable = "avx512f,avx512bw,avx512bitalg,popcnt")]
 #[inline]
 pub(crate) unsafe fn flush_plane8_icelake(
     plane: core::arch::x86_64::__m512i,
@@ -130,7 +144,7 @@ pub(crate) unsafe fn flush_plane8_icelake(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
+#[target_feature(enable = "avx512f,avx512bw,popcnt")]
 #[inline]
 pub(crate) unsafe fn flush_plane8_avx512bw(
     mut plane: core::arch::x86_64::__m512i,
@@ -145,7 +159,7 @@ pub(crate) unsafe fn flush_plane8_avx512bw(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt")]
 #[inline]
 pub(crate) unsafe fn flush_plane8_avx2(
     mut plane: core::arch::x86_64::__m256i,
@@ -205,7 +219,7 @@ impl PlaneAcc512 {
         self.count == 15
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512bitalg")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512bitalg,popcnt")]
     #[inline]
     pub(crate) unsafe fn flush_icelake(&mut self, out: &mut [u32; 8]) {
         use core::arch::x86_64::*;
@@ -229,7 +243,7 @@ impl PlaneAcc512 {
         self.count = 0;
     }
 
-    #[target_feature(enable = "avx512f,avx512bw")]
+    #[target_feature(enable = "avx512f,avx512bw,popcnt")]
     #[inline]
     pub(crate) unsafe fn flush_bw(&mut self, out: &mut [u32; 8]) {
         use core::arch::x86_64::*;
@@ -300,7 +314,7 @@ impl PlaneAcc256 {
         self.count == 15
     }
 
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,popcnt")]
     #[inline]
     pub(crate) unsafe fn flush(&mut self, out: &mut [u32; 8]) {
         use core::arch::x86_64::*;
@@ -540,7 +554,8 @@ impl Hist16Acc256 {
     }
 }
 
-/// Counts nibble frequencies `(hi, lo)` across `data` using register-resident CSA trees.
+/// Counts nibble frequencies `(hi, lo)` across `data` using direct GFNI byte accumulation
+/// (IceLake + GFNI), register-resident bitplane CSA (IceLake / AVX-512BW), or AVX2 fallback.
 #[inline]
 pub(crate) fn count_nibbles_pair_simd(
     data: &[u8],
@@ -552,21 +567,255 @@ pub(crate) fn count_nibbles_pair_simd(
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if level >= SimdLevel::Avx512Bw && data.len() >= 64 {
+        let eff = effective_simd_level(level);
+        if eff >= SimdLevel::Avx512Vbmi && data.len() >= 64 {
+            if host_has_avx512_gfni() {
+                // SAFETY: `host_has_avx512_gfni()` guarantees IceLake AVX-512 + GFNI + POPCNT.
+                return unsafe { count_nibbles_pair_avx512_gfni(data, caseless) };
+            }
             if host_has_avx512_icelake() {
-                // SAFETY: `host_has_avx512_icelake()` guarantees AVX-512F/BW/VL/DQ/CD/VBMI/BITALG/VPOPCNTDQ.
+                // SAFETY: `host_has_avx512_icelake()` guarantees AVX-512F/BW/VL/DQ/CD/VBMI/BITALG/VPOPCNTDQ/POPCNT.
                 return unsafe { count_nibbles_pair_avx512_icelake(data, caseless) };
             }
-            // SAFETY: `level` guarantees AVX-512F + AVX-512BW support.
+        }
+        if eff >= SimdLevel::Avx512Bw && data.len() >= 64 {
+            // SAFETY: `eff` guarantees AVX-512F + AVX-512BW + POPCNT support.
             return unsafe { count_nibbles_pair_avx512_bw(data, caseless) };
         }
-        if level >= SimdLevel::Avx2 && data.len() >= 32 {
-            // SAFETY: `level` guarantees AVX2 support.
+        if eff >= SimdLevel::Avx2 && data.len() >= 32 {
+            // SAFETY: `eff` guarantees AVX2 + POPCNT support.
             return unsafe { count_nibbles_pair_avx2(data, caseless) };
         }
     }
     let _ = level;
     count_nibbles_pair_scalar(data, caseless)
+}
+
+/// Reduces a pair of GFNI byte-accumulated halves `(acc_lo, acc_hi)` (up to 31 vectors each)
+/// into `tot_lo64` (`bins 0..8`) and `tot_hi64` (`bins 8..16`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[inline]
+pub(crate) unsafe fn reduce_gfni_pair_add_u64(
+    acc_lo: core::arch::x86_64::__m512i,
+    acc_hi: core::arch::x86_64::__m512i,
+    transpose_idx: core::arch::x86_64::__m512i,
+    zero: core::arch::x86_64::__m512i,
+    tot_lo64: &mut core::arch::x86_64::__m512i,
+    tot_hi64: &mut core::arch::x86_64::__m512i,
+) {
+    use core::arch::x86_64::*;
+    let g_lo = _mm512_permutexvar_epi8(transpose_idx, acc_lo);
+    let g_hi = _mm512_permutexvar_epi8(transpose_idx, acc_hi);
+    *tot_lo64 = _mm512_add_epi64(*tot_lo64, _mm512_sad_epu8(g_lo, zero));
+    *tot_hi64 = _mm512_add_epi64(*tot_hi64, _mm512_sad_epu8(g_hi, zero));
+}
+
+/// Packs `(tot_lo64, tot_hi64)` (`8 × u64` each) into a single `16 × u32` ZMM vector.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[inline]
+pub(crate) unsafe fn pack_u64_pair_to_u32_zmm(
+    tot_lo64: core::arch::x86_64::__m512i,
+    tot_hi64: core::arch::x86_64::__m512i,
+) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::*;
+    let lo256 = _mm512_cvtepi64_epi32(tot_lo64);
+    let hi256 = _mm512_cvtepi64_epi32(tot_hi64);
+    _mm512_inserti32x8::<1>(_mm512_castsi256_si512(lo256), hi256)
+}
+
+/// Zero-divider `entropy_from_16` on AVX-512: dual-ZMM `VPERMT2PS` lookup for `c <= 31`,
+/// masked L1D gather for `32..=256`, and vectorized `fast_log2_ps_avx512` only for `c > 256`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512vbmi,popcnt")]
+#[inline]
+pub(crate) unsafe fn entropy_from_16_avx512(
+    counts: core::arch::x86_64::__m512i,
+    len: usize,
+    lut0: core::arch::x86_64::__m512,
+    lut1: core::arch::x86_64::__m512,
+) -> f32 {
+    use core::arch::x86_64::*;
+    if len <= 1 {
+        return 0.0;
+    }
+    if _mm512_cmpeq_epi32_mask(counts, _mm512_set1_epi32(len as i32)) != 0 {
+        return 0.0;
+    }
+    let mut terms = _mm512_permutex2var_ps(lut0, counts, lut1);
+    let gt31 = _mm512_cmpgt_epu32_mask(counts, _mm512_set1_epi32(31));
+    if gt31 != 0 {
+        let le256 = _mm512_cmple_epu32_mask(counts, _mm512_set1_epi32(256));
+        let gather_m = gt31 & le256;
+        if gather_m != 0 {
+            terms = unsafe {
+                _mm512_mask_i32gather_ps::<4>(terms, gather_m, counts, C_LOG2_C_SMALL.as_ptr())
+            };
+        }
+        let gt256 = gt31 & !le256;
+        if gt256 != 0 {
+            let cf = _mm512_cvtepi32_ps(counts);
+            let safe_cf = _mm512_mask_blend_ps(gt256, _mm512_set1_ps(1.0), cf);
+            let lg = unsafe { fast_log2_ps_avx512(safe_cf) };
+            terms = _mm512_mask_mul_ps(terms, gt256, cf, lg);
+        }
+    }
+    let sum = _mm512_reduce_add_ps(terms);
+    (fast_log2_u32(len as u32) - sum / (len as f32)).clamp(0.0, 4.0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512bitalg,gfni,popcnt")]
+unsafe fn count_nibbles_pair_avx512_gfni(data: &[u8], caseless: bool) -> ([u32; 16], [u32; 16]) {
+    use core::arch::x86_64::*;
+    let lut_lo = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_0_7_16.as_ptr().cast()) });
+    let lut_hi = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_8_15_16.as_ptr().cast()) });
+    let basis = _mm512_set1_epi64(GFNI_TRANSPOSE_BASIS);
+    let tr_idx = unsafe { _mm512_loadu_si512(TRANSPOSE_QWORD_IDX.as_ptr().cast::<__m512i>()) };
+    let mask_0f = _mm512_set1_epi8(0x0F);
+    let gt_a_sub1 = _mm512_set1_epi8((b'A' - 1) as i8);
+    let lt_z_add1 = _mm512_set1_epi8((b'Z' + 1) as i8);
+    let bit32 = _mm512_set1_epi8(0x20);
+    let zero = _mm512_setzero_si512();
+
+    let mut acc_lo_lo = zero;
+    let mut acc_lo_hi = zero;
+    let mut acc_hi_lo = zero;
+    let mut acc_hi_hi = zero;
+    let mut tot_lo_lo = zero;
+    let mut tot_lo_hi = zero;
+    let mut tot_hi_lo = zero;
+    let mut tot_hi_hi = zero;
+    let mut batch = 0u32;
+
+    let ptr = data.as_ptr();
+    let len = data.len();
+    let mut i = 0usize;
+
+    while i + 64 <= len {
+        let mut v = unsafe { _mm512_loadu_si512(ptr.add(i).cast::<__m512i>()) };
+        if caseless {
+            v = unsafe { fold_ascii_avx512(v, gt_a_sub1, lt_z_add1, bit32) };
+        }
+        let v_lo = _mm512_and_si512(v, mask_0f);
+        let v_hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask_0f);
+
+        let pl0 = _mm512_shuffle_epi8(lut_lo, v_lo);
+        let pl1 = _mm512_shuffle_epi8(lut_hi, v_lo);
+        let ph0 = _mm512_shuffle_epi8(lut_lo, v_hi);
+        let ph1 = _mm512_shuffle_epi8(lut_hi, v_hi);
+
+        acc_lo_lo = _mm512_add_epi8(
+            acc_lo_lo,
+            _mm512_popcnt_epi8(_mm512_gf2p8affine_epi64_epi8::<0>(basis, pl0)),
+        );
+        acc_lo_hi = _mm512_add_epi8(
+            acc_lo_hi,
+            _mm512_popcnt_epi8(_mm512_gf2p8affine_epi64_epi8::<0>(basis, pl1)),
+        );
+        acc_hi_lo = _mm512_add_epi8(
+            acc_hi_lo,
+            _mm512_popcnt_epi8(_mm512_gf2p8affine_epi64_epi8::<0>(basis, ph0)),
+        );
+        acc_hi_hi = _mm512_add_epi8(
+            acc_hi_hi,
+            _mm512_popcnt_epi8(_mm512_gf2p8affine_epi64_epi8::<0>(basis, ph1)),
+        );
+
+        batch += 1;
+        if batch == 31 {
+            unsafe {
+                reduce_gfni_pair_add_u64(
+                    acc_lo_lo,
+                    acc_lo_hi,
+                    tr_idx,
+                    zero,
+                    &mut tot_lo_lo,
+                    &mut tot_lo_hi,
+                );
+                reduce_gfni_pair_add_u64(
+                    acc_hi_lo,
+                    acc_hi_hi,
+                    tr_idx,
+                    zero,
+                    &mut tot_hi_lo,
+                    &mut tot_hi_hi,
+                );
+            }
+            acc_lo_lo = zero;
+            acc_lo_hi = zero;
+            acc_hi_lo = zero;
+            acc_hi_hi = zero;
+            batch = 0;
+        }
+        i += 64;
+    }
+
+    if i < len {
+        let rem = len - i;
+        let tail_m = (1u64 << rem) - 1;
+        let mut v = unsafe { _mm512_maskz_loadu_epi8(tail_m, ptr.add(i).cast()) };
+        if caseless {
+            v = unsafe { fold_ascii_avx512(v, gt_a_sub1, lt_z_add1, bit32) };
+        }
+        let v_lo = _mm512_and_si512(v, mask_0f);
+        let v_hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask_0f);
+
+        let pl0 = _mm512_maskz_shuffle_epi8(tail_m, lut_lo, v_lo);
+        let pl1 = _mm512_maskz_shuffle_epi8(tail_m, lut_hi, v_lo);
+        let ph0 = _mm512_maskz_shuffle_epi8(tail_m, lut_lo, v_hi);
+        let ph1 = _mm512_maskz_shuffle_epi8(tail_m, lut_hi, v_hi);
+
+        acc_lo_lo = _mm512_add_epi8(
+            acc_lo_lo,
+            _mm512_popcnt_epi8(_mm512_gf2p8affine_epi64_epi8::<0>(basis, pl0)),
+        );
+        acc_lo_hi = _mm512_add_epi8(
+            acc_lo_hi,
+            _mm512_popcnt_epi8(_mm512_gf2p8affine_epi64_epi8::<0>(basis, pl1)),
+        );
+        acc_hi_lo = _mm512_add_epi8(
+            acc_hi_lo,
+            _mm512_popcnt_epi8(_mm512_gf2p8affine_epi64_epi8::<0>(basis, ph0)),
+        );
+        acc_hi_hi = _mm512_add_epi8(
+            acc_hi_hi,
+            _mm512_popcnt_epi8(_mm512_gf2p8affine_epi64_epi8::<0>(basis, ph1)),
+        );
+        batch += 1;
+    }
+
+    if batch != 0 {
+        unsafe {
+            reduce_gfni_pair_add_u64(
+                acc_lo_lo,
+                acc_lo_hi,
+                tr_idx,
+                zero,
+                &mut tot_lo_lo,
+                &mut tot_lo_hi,
+            );
+            reduce_gfni_pair_add_u64(
+                acc_hi_lo,
+                acc_hi_hi,
+                tr_idx,
+                zero,
+                &mut tot_hi_lo,
+                &mut tot_hi_hi,
+            );
+        }
+    }
+
+    let hi_z = unsafe { pack_u64_pair_to_u32_zmm(tot_hi_lo, tot_hi_hi) };
+    let lo_z = unsafe { pack_u64_pair_to_u32_zmm(tot_lo_lo, tot_lo_hi) };
+    let mut hi = [0u32; 16];
+    let mut lo = [0u32; 16];
+    unsafe {
+        _mm512_storeu_si512(hi.as_mut_ptr().cast::<__m512i>(), hi_z);
+        _mm512_storeu_si512(lo.as_mut_ptr().cast::<__m512i>(), lo_z);
+    }
+    (hi, lo)
 }
 
 #[inline]
@@ -620,7 +869,7 @@ pub(crate) unsafe fn fold_ascii_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512bitalg")]
+#[target_feature(enable = "avx512f,avx512bw,avx512bitalg,popcnt")]
 unsafe fn count_nibbles_pair_avx512_icelake(data: &[u8], caseless: bool) -> ([u32; 16], [u32; 16]) {
     use core::arch::x86_64::*;
     let lut_lo = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_0_7_16.as_ptr().cast()) });
@@ -670,7 +919,7 @@ unsafe fn count_nibbles_pair_avx512_icelake(data: &[u8], caseless: bool) -> ([u3
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
+#[target_feature(enable = "avx512f,avx512bw,popcnt")]
 unsafe fn count_nibbles_pair_avx512_bw(data: &[u8], caseless: bool) -> ([u32; 16], [u32; 16]) {
     use core::arch::x86_64::*;
     let lut_lo = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_0_7_16.as_ptr().cast()) });
@@ -720,7 +969,7 @@ unsafe fn count_nibbles_pair_avx512_bw(data: &[u8], caseless: bool) -> ([u32; 16
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt")]
 unsafe fn count_nibbles_pair_avx2(data: &[u8], caseless: bool) -> ([u32; 16], [u32; 16]) {
     use core::arch::x86_64::*;
     let lut_lo =

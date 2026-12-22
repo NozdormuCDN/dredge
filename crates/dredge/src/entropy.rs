@@ -3,8 +3,8 @@
 
 pub use dredge_simd::entropy::*;
 
-use crate::lit::sync::{SYNC_KEY_LEN, SYNC_LOOKAHEAD, sync_mask_block};
-use dredge_simd::{SimdLevel, host_platform};
+use crate::lit::sync::{SYNC_KEY_LEN, sync_scan_blocks};
+use dredge_simd::{SimdLevel, effective_simd_level, host_platform};
 
 /// Output of [`sync_structural_complexity`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -147,6 +147,7 @@ pub fn sync_structural_complexity_with_level(
         };
     }
 
+    let eff = effective_simd_level(level);
     let valid_starts = len - SYNC_KEY_LEN + 1;
     let mut total_anchors = 0u32;
     let mut first_anchor_hash: Option<u64> = None;
@@ -160,14 +161,68 @@ pub fn sync_structural_complexity_with_level(
     // 256-bucket HyperLogLog sketch (`m = 256`, `alpha_m = 0.71827`).
     let mut hll = [0u8; 256];
 
-    let mut base = 0usize;
-    while base < valid_starts {
-        let max_by_la = len.saturating_sub(base + SYNC_LOOKAHEAD);
-        if max_by_la == 0 {
-            break;
+    #[inline(always)]
+    fn hll_update(hll: &mut [u8; 256], h: u64) {
+        let bucket = (h >> 56) as usize;
+        let rem = (h << 8) | 0x80; // guarantee rank <= 57
+        let rank = (rem.leading_zeros() as u8).saturating_add(1);
+        if rank > hll[bucket] {
+            hll[bucket] = rank;
         }
-        let count = (valid_starts - base).min(64).min(max_by_la);
-        let mut mask = sync_mask_block(&data[base..], count, level);
+    }
+
+    sync_scan_blocks(data, valid_starts, eff, |base, mut mask| {
+        if overflowed {
+            // Fast steady-state HLL path: 4-way interleaved scalar `u128` hash ILP.
+            total_anchors = total_anchors.saturating_add(mask.count_ones());
+            if caseless {
+                while mask.count_ones() >= 4 {
+                    let p0 = base + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let p1 = base + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let p2 = base + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let p3 = base + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let h0 = hash_sync_window_16(&data[p0..p0 + SYNC_KEY_LEN], true);
+                    let h1 = hash_sync_window_16(&data[p1..p1 + SYNC_KEY_LEN], true);
+                    let h2 = hash_sync_window_16(&data[p2..p2 + SYNC_KEY_LEN], true);
+                    let h3 = hash_sync_window_16(&data[p3..p3 + SYNC_KEY_LEN], true);
+                    hll_update(&mut hll, h0);
+                    hll_update(&mut hll, h1);
+                    hll_update(&mut hll, h2);
+                    hll_update(&mut hll, h3);
+                }
+            } else {
+                while mask.count_ones() >= 4 {
+                    let p0 = base + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let p1 = base + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let p2 = base + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let p3 = base + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let h0 = hash_sync_window_16(&data[p0..p0 + SYNC_KEY_LEN], false);
+                    let h1 = hash_sync_window_16(&data[p1..p1 + SYNC_KEY_LEN], false);
+                    let h2 = hash_sync_window_16(&data[p2..p2 + SYNC_KEY_LEN], false);
+                    let h3 = hash_sync_window_16(&data[p3..p3 + SYNC_KEY_LEN], false);
+                    hll_update(&mut hll, h0);
+                    hll_update(&mut hll, h1);
+                    hll_update(&mut hll, h2);
+                    hll_update(&mut hll, h3);
+                }
+            }
+            while mask != 0 {
+                let pos = base + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let h = hash_sync_window_16(&data[pos..pos + SYNC_KEY_LEN], caseless);
+                hll_update(&mut hll, h);
+            }
+            return;
+        }
+
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             let pos = base + bit;
@@ -182,7 +237,6 @@ pub fn sync_structural_complexity_with_level(
             }
             total_anchors = total_anchors.saturating_add(1);
 
-            // Always feed HLL so transitioning past 64 distinct anchors is seamless.
             let bucket = (h >> 56) as usize;
             let prev_rank = hll[bucket];
             let rem = (h << 8) | 0x80; // guarantee rank <= 57
@@ -192,8 +246,7 @@ pub fn sync_structural_complexity_with_level(
             }
 
             if !overflowed {
-                // `prev_rank == 0` guarantees no hash with this top-byte bucket was seen yet.
-                let seen = prev_rank != 0 && exact_contains_u64(&exact.0, exact_len, h, level);
+                let seen = prev_rank != 0 && exact_contains_u64(&exact.0, exact_len, h, eff);
                 if !seen {
                     if exact_len < exact.0.len() {
                         exact.0[exact_len] = h;
@@ -204,8 +257,7 @@ pub fn sync_structural_complexity_with_level(
                 }
             }
         }
-        base += count;
-    }
+    });
 
     if total_anchors == 0 {
         return SyncComplexityReport {

@@ -172,8 +172,21 @@ pub const HARMONIC_DIV_LN2_SMALL: [f32; 257] = build_harmonic_div_ln2_small();
 /// Precomputed `c * H_{c-1} / ln(2)` for `0..=256` (`0, 1 -> 0.0`).
 pub const C_HARMONIC_LOG2_SMALL: [f32; 257] = build_c_harmonic_log2_small();
 
+const fn build_delta_q24_small() -> [i64; 256] {
+    let mut t = [0i64; 256];
+    let mut c = 0usize;
+    while c < 256 {
+        t[c] = TERM_Q24_SMALL[c + 1] as i64 - TERM_Q24_SMALL[c] as i64;
+        c += 1;
+    }
+    t
+}
+
 /// Precomputed Q24-scaled `round(c * log2(c) * 2^24)` for `0..=256`.
 pub const TERM_Q24_SMALL: [u64; 257] = build_term_q24_small();
+
+/// Precomputed Q24 first differences `TERM_Q24_SMALL[c + 1] - TERM_Q24_SMALL[c]` for `0..256`.
+pub const DELTA_Q24_SMALL: [i64; 256] = build_delta_q24_small();
 
 /// High-accuracy zero-`libm` base-2 logarithm for positive finite `f32`.
 ///
@@ -370,6 +383,9 @@ pub(crate) fn entropy_from_16(counts: &[u32; 16], len: usize) -> f32 {
     }
     let mut sum = 0.0f32;
     for &c in counts {
+        if c as usize == len {
+            return 0.0;
+        }
         if c > 1 {
             sum += c_log2_c(c);
         }

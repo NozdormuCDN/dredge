@@ -46,6 +46,7 @@ impl TruffleMask {
         if haystack.is_empty() {
             return None;
         }
+        let level = crate::platform::effective_simd_level(level);
         #[cfg(target_arch = "x86_64")]
         {
             match level {
@@ -100,10 +101,17 @@ impl TruffleMask {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if level >= SimdLevel::Avx2 && haystack.len() >= 32 {
+            let eff = crate::platform::effective_simd_level(level);
+            if eff >= SimdLevel::Avx512Vbmi && haystack.len() >= 64 {
+                return unsafe { self.rfind_avx512vbmi(haystack) };
+            }
+            if eff >= SimdLevel::Avx512Bw && haystack.len() >= 64 {
+                return unsafe { self.rfind_avx512bw(haystack) };
+            }
+            if eff >= SimdLevel::Avx2 && haystack.len() >= 32 {
                 return unsafe { self.rfind_avx2(haystack) };
             }
-            if level >= SimdLevel::Sse42 && haystack.len() >= 16 {
+            if eff >= SimdLevel::Sse42 && haystack.len() >= 16 {
                 return unsafe { self.rfind_sse42(haystack) };
             }
         }
@@ -338,14 +346,12 @@ impl TruffleMask {
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
     unsafe fn find_avx512vbmi(&self, haystack: &[u8]) -> Option<usize> {
         use core::arch::x86_64::*;
-        let mut wide64 = [0u8; 64];
-        wide64[..32].copy_from_slice(&self.wide_32);
-        wide64[32..].copy_from_slice(&self.wide_32);
-        let tbl = unsafe { _mm512_loadu_si512(wide64.as_ptr() as *const __m512i) };
+        let tbl = _mm512_broadcast_i64x4(unsafe {
+            _mm256_loadu_si256(self.wide_32.as_ptr() as *const __m256i)
+        });
         let bit_sel = _mm512_broadcast_i32x4(unsafe {
             _mm_loadu_si128(BIT_SELECT_TABLE.as_ptr() as *const __m128i)
         });
-        let low5_mask = _mm512_set1_epi8(0x1F);
         let top3_mask = _mm512_set1_epi8(0x07);
 
         let ptr = haystack.as_ptr();
@@ -353,7 +359,8 @@ impl TruffleMask {
         let mut i = 0usize;
         while i + 64 <= len {
             let c = unsafe { _mm512_loadu_si512(ptr.add(i) as *const __m512i) };
-            let col = _mm512_permutexvar_epi8(_mm512_and_si512(c, low5_mask), tbl);
+            // `VPERMB` uses only index bits 0..5, and both 32B halves of `tbl` are identical.
+            let col = _mm512_permutexvar_epi8(c, tbl);
             let bit = _mm512_permutexvar_epi8(
                 _mm512_and_si512(_mm512_srli_epi16(c, 5), top3_mask),
                 bit_sel,
@@ -367,7 +374,7 @@ impl TruffleMask {
         if i < len {
             let tail = len - 64;
             let c = unsafe { _mm512_loadu_si512(ptr.add(tail) as *const __m512i) };
-            let col = _mm512_permutexvar_epi8(_mm512_and_si512(c, low5_mask), tbl);
+            let col = _mm512_permutexvar_epi8(c, tbl);
             let bit = _mm512_permutexvar_epi8(
                 _mm512_and_si512(_mm512_srli_epi16(c, 5), top3_mask),
                 bit_sel,
@@ -375,6 +382,103 @@ impl TruffleMask {
             let non_zero = _mm512_test_epi8_mask(col, bit);
             if non_zero != 0 {
                 return Some(tail + non_zero.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    unsafe fn rfind_avx512vbmi(&self, haystack: &[u8]) -> Option<usize> {
+        use core::arch::x86_64::*;
+        let tbl = _mm512_broadcast_i64x4(unsafe {
+            _mm256_loadu_si256(self.wide_32.as_ptr() as *const __m256i)
+        });
+        let bit_sel = _mm512_broadcast_i32x4(unsafe {
+            _mm_loadu_si128(BIT_SELECT_TABLE.as_ptr() as *const __m128i)
+        });
+        let top3_mask = _mm512_set1_epi8(0x07);
+
+        let ptr = haystack.as_ptr();
+        let mut end = haystack.len();
+        while end >= 64 {
+            let pos = end - 64;
+            let c = unsafe { _mm512_loadu_si512(ptr.add(pos) as *const __m512i) };
+            let col = _mm512_permutexvar_epi8(c, tbl);
+            let bit = _mm512_permutexvar_epi8(
+                _mm512_and_si512(_mm512_srli_epi16(c, 5), top3_mask),
+                bit_sel,
+            );
+            let non_zero = _mm512_test_epi8_mask(col, bit);
+            if non_zero != 0 {
+                return Some(pos + (63 - non_zero.leading_zeros() as usize));
+            }
+            end -= 64;
+        }
+        if end > 0 {
+            let valid = (1u64 << end) - 1;
+            let c = unsafe { _mm512_maskz_loadu_epi8(valid, ptr.cast()) };
+            let col = _mm512_permutexvar_epi8(c, tbl);
+            let bit = _mm512_permutexvar_epi8(
+                _mm512_and_si512(_mm512_srli_epi16(c, 5), top3_mask),
+                bit_sel,
+            );
+            let non_zero = _mm512_test_epi8_mask(col, bit) & valid;
+            if non_zero != 0 {
+                return Some(63 - non_zero.leading_zeros() as usize);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn rfind_avx512bw(&self, haystack: &[u8]) -> Option<usize> {
+        use core::arch::x86_64::*;
+        let m_clear = _mm512_broadcast_i32x4(unsafe {
+            _mm_loadu_si128(self.lo_highclear.as_ptr() as *const __m128i)
+        });
+        let m_set = _mm512_broadcast_i32x4(unsafe {
+            _mm_loadu_si128(self.lo_highset.as_ptr() as *const __m128i)
+        });
+        let bit_sel = _mm512_broadcast_i32x4(unsafe {
+            _mm_loadu_si128(BIT_SELECT_TABLE.as_ptr() as *const __m128i)
+        });
+        let high_const = _mm512_set1_epi8(-128i8);
+        let idx_mask = _mm512_set1_epi8(-113i8);
+        let nib_mask = _mm512_set1_epi8(0x07);
+
+        let ptr = haystack.as_ptr();
+        let mut end = haystack.len();
+        while end >= 64 {
+            let pos = end - 64;
+            let c = unsafe { _mm512_loadu_si512(ptr.add(pos) as *const __m512i) };
+            let s1 = _mm512_shuffle_epi8(m_clear, _mm512_and_si512(c, idx_mask));
+            let s2 = _mm512_shuffle_epi8(
+                m_set,
+                _mm512_and_si512(_mm512_xor_si512(c, high_const), idx_mask),
+            );
+            let s3 =
+                _mm512_shuffle_epi8(bit_sel, _mm512_and_si512(_mm512_srli_epi16(c, 4), nib_mask));
+            let non_zero = _mm512_test_epi8_mask(_mm512_or_si512(s1, s2), s3);
+            if non_zero != 0 {
+                return Some(pos + (63 - non_zero.leading_zeros() as usize));
+            }
+            end -= 64;
+        }
+        if end > 0 {
+            let valid = (1u64 << end) - 1;
+            let c = unsafe { _mm512_maskz_loadu_epi8(valid, ptr.cast()) };
+            let s1 = _mm512_shuffle_epi8(m_clear, _mm512_and_si512(c, idx_mask));
+            let s2 = _mm512_shuffle_epi8(
+                m_set,
+                _mm512_and_si512(_mm512_xor_si512(c, high_const), idx_mask),
+            );
+            let s3 =
+                _mm512_shuffle_epi8(bit_sel, _mm512_and_si512(_mm512_srli_epi16(c, 4), nib_mask));
+            let non_zero = _mm512_test_epi8_mask(_mm512_or_si512(s1, s2), s3) & valid;
+            if non_zero != 0 {
+                return Some(63 - non_zero.leading_zeros() as usize);
             }
         }
         None

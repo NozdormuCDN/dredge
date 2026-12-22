@@ -3,9 +3,10 @@
 
 use crate::entropy::math::{c_log2_c_f64, fast_log2_f64, fast_log2_u64};
 use crate::entropy::profile::{
-    accumulate_slice_into_banks, merge_banks_with_level, reduce_shannon_with_level,
+    accumulate_slice_into_banks, build_histogram_with_level, merge_banks_with_level,
+    reduce_shannon_with_level,
 };
-use crate::platform::{SimdLevel, host_platform};
+use crate::platform::{SimdLevel, effective_simd_level, host_platform};
 
 /// Output of [`EntropyAccumulator::js_divergence`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -97,10 +98,16 @@ impl EntropyAccumulator {
         if chunk.is_empty() {
             return;
         }
+        let eff = effective_simd_level(level);
+        if chunk.len() >= 512 {
+            let merged = build_histogram_with_level(chunk, caseless, eff);
+            self.add_bins_with_level(&merged, chunk.len() as u64, eff);
+            return;
+        }
         let mut banks = [[0u32; 256]; 4];
-        accumulate_slice_into_banks(&mut banks, chunk, caseless, level);
-        let merged = merge_banks_with_level(&banks, level);
-        self.add_bins_with_level(&merged, chunk.len() as u64, level);
+        accumulate_slice_into_banks(&mut banks, chunk, caseless, eff);
+        let merged = merge_banks_with_level(&banks, eff);
+        self.add_bins_with_level(&merged, chunk.len() as u64, eff);
     }
 
     /// Merges another accumulator into `self` via SIMD addition.
@@ -115,18 +122,12 @@ impl EntropyAccumulator {
         if other.total_len == 0 {
             return;
         }
-        self.add_bins_with_level(&other.counts, other.total_len, level);
+        self.add_bins_with_level(&other.counts, other.total_len, effective_simd_level(level));
     }
 
     #[inline]
     fn add_bins_with_level(&mut self, rhs: &[u32; 256], rhs_len: u64, level: SimdLevel) {
-        let mut will_overflow = false;
-        for i in 0..256 {
-            if self.counts[i] > u32::MAX - rhs[i] {
-                will_overflow = true;
-                break;
-            }
-        }
+        let will_overflow = self.check_add_overflow_simd(rhs, level);
         if will_overflow {
             self.scale_decay_with_level(1, level);
             let mut tmp = [0u32; 256];
@@ -140,6 +141,26 @@ impl EntropyAccumulator {
         }
         self.add_bins_unchecked_simd(rhs, level);
         self.total_len += rhs_len;
+    }
+
+    #[inline]
+    fn check_add_overflow_simd(&self, rhs: &[u32; 256], level: SimdLevel) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if level >= SimdLevel::Avx512Bw {
+                return unsafe { check_add_overflow_avx512(&self.counts, rhs) };
+            }
+            if level >= SimdLevel::Avx2 {
+                return unsafe { check_add_overflow_avx2(&self.counts, rhs) };
+            }
+        }
+        let _ = level;
+        for i in 0..256 {
+            if self.counts[i] > u32::MAX - rhs[i] {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]
@@ -192,6 +213,7 @@ impl EntropyAccumulator {
             self.reset();
             return;
         }
+        let level = effective_simd_level(level);
         #[cfg(target_arch = "x86_64")]
         {
             if level >= SimdLevel::Avx512Bw {
@@ -258,6 +280,9 @@ impl EntropyAccumulator {
         }
         let mut sum = 0.0f64;
         for &c in &self.counts {
+            if u64::from(c) == self.total_len {
+                return 0.0;
+            }
             if c > 1 {
                 sum += c_log2_c_f64(u64::from(c));
             }
@@ -320,10 +345,11 @@ impl EntropyAccumulator {
             };
         }
 
+        let eff = effective_simd_level(level);
         #[cfg(target_arch = "x86_64")]
         {
-            if self.total_len < (1u64 << 31) && baseline.total_len < (1u64 << 31) {
-                if level >= SimdLevel::Avx512Bw {
+            if self.total_len <= (1u64 << 24) && baseline.total_len <= (1u64 << 24) {
+                if eff >= SimdLevel::Avx512Bw {
                     return unsafe {
                         js_divergence_avx512(
                             &self.counts,
@@ -333,7 +359,7 @@ impl EntropyAccumulator {
                         )
                     };
                 }
-                if level >= SimdLevel::Avx2 {
+                if eff >= SimdLevel::Avx2 {
                     return unsafe {
                         js_divergence_avx2(
                             &self.counts,
@@ -345,7 +371,7 @@ impl EntropyAccumulator {
                 }
             }
         }
-        let _ = level;
+        let _ = eff;
 
         let inv_p = 1.0 / (self.total_len as f64);
         let inv_q = 1.0 / (baseline.total_len as f64);
@@ -392,7 +418,7 @@ impl EntropyAccumulator {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,popcnt")]
 unsafe fn js_divergence_avx512(
     p_counts: &[u32; 256],
     p_total: u64,
@@ -404,17 +430,22 @@ unsafe fn js_divergence_avx512(
 
     let inv_p = _mm512_set1_ps(1.0 / (p_total as f32));
     let inv_q = _mm512_set1_ps(1.0 / (q_total as f32));
+    let inv_p_d = 1.0 / (p_total as f64);
+    let inv_q_d = 1.0 / (q_total as f64);
     let half = _mm512_set1_ps(0.5);
     let zero_i = _mm512_setzero_si512();
     let zero_f = _mm512_setzero_ps();
     let one_f = _mm512_set1_ps(1.0);
+    let neg_one = _mm512_set1_ps(-1.0);
+    // Conservative f32 candidate margin covering N <= 2^24 rounding before exact f64 tie-break.
+    const SURGE_MARGIN_F32: f32 = 1.0 / ((1u32 << 20) as f32);
 
     let mut hp_v = zero_f;
     let mut hq_v = zero_f;
     let mut hm_v = zero_f;
-    let mut best_delta = 0.0f32;
-    let mut best_sym = 0u8;
-    let mut best_delta_v = zero_f;
+    let mut best_f32_v = neg_one;
+    let mut deltas = [0.0f32; 256];
+    let mut active_chunks = 0u16;
 
     let mut i = 0usize;
     while i < 256 {
@@ -440,24 +471,37 @@ unsafe fn js_divergence_avx512(
             let lgm = unsafe { fast_log2_ps_avx512(_mm512_mask_blend_ps(m_any, one_f, m)) };
             hm_v = _mm512_mask_sub_ps(hm_v, m_any, hm_v, _mm512_mul_ps(m, lgm));
 
-            let delta = _mm512_sub_ps(p, q);
-            let mut beat = _mm512_cmp_ps_mask(delta, best_delta_v, _CMP_GT_OQ);
-            if beat != 0 {
-                let mut dl = [0.0f32; 16];
-                unsafe { _mm512_storeu_ps(dl.as_mut_ptr(), delta) };
-                while beat != 0 {
-                    let lane = beat.trailing_zeros() as usize;
-                    let d = dl[lane];
-                    if d > best_delta {
-                        best_delta = d;
-                        best_sym = (i + lane) as u8;
-                    }
-                    beat &= beat - 1;
-                }
-                best_delta_v = _mm512_set1_ps(best_delta);
-            }
+            let d_masked = _mm512_mask_blend_ps(m_any, neg_one, _mm512_sub_ps(p, q));
+            best_f32_v = _mm512_max_ps(best_f32_v, d_masked);
+            unsafe { _mm512_storeu_ps(deltas.as_mut_ptr().add(i), d_masked) };
+            active_chunks |= 1u16 << (i >> 4);
         }
         i += 16;
+    }
+
+    let max_f32 = _mm512_reduce_max_ps(best_f32_v);
+    let mut best_delta = 0.0f64;
+    let mut best_sym = 0u8;
+    if max_f32 > -SURGE_MARGIN_F32 {
+        let thresh = _mm512_set1_ps((max_f32 - SURGE_MARGIN_F32).max(-SURGE_MARGIN_F32));
+        let mut ac = active_chunks;
+        while ac != 0 {
+            let chunk = ac.trailing_zeros() as usize;
+            ac &= ac - 1;
+            let base = chunk * 16;
+            let dv = unsafe { _mm512_loadu_ps(deltas.as_ptr().add(base)) };
+            let mut cand = _mm512_cmp_ps_mask(dv, thresh, _CMP_GE_OQ);
+            while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let idx = base + lane;
+                let d = f64::from(p_counts[idx]) * inv_p_d - f64::from(q_counts[idx]) * inv_q_d;
+                if d > best_delta {
+                    best_delta = d;
+                    best_sym = idx as u8;
+                }
+            }
+        }
     }
 
     let h_p = _mm512_reduce_add_ps(hp_v);
@@ -469,12 +513,12 @@ unsafe fn js_divergence_avx512(
         current_h0: h_p.clamp(0.0, 8.0),
         baseline_h0: h_q.clamp(0.0, 8.0),
         top_surge_symbol: best_sym,
-        top_surge_prob_delta: best_delta.max(0.0),
+        top_surge_prob_delta: best_delta.max(0.0) as f32,
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt")]
 unsafe fn js_divergence_avx2(
     p_counts: &[u32; 256],
     p_total: u64,
@@ -486,17 +530,21 @@ unsafe fn js_divergence_avx2(
 
     let inv_p = _mm256_set1_ps(1.0 / (p_total as f32));
     let inv_q = _mm256_set1_ps(1.0 / (q_total as f32));
+    let inv_p_d = 1.0 / (p_total as f64);
+    let inv_q_d = 1.0 / (q_total as f64);
     let half = _mm256_set1_ps(0.5);
     let zero_i = _mm256_setzero_si256();
     let zero_f = _mm256_setzero_ps();
     let one_f = _mm256_set1_ps(1.0);
+    let neg_one = _mm256_set1_ps(-1.0);
+    const SURGE_MARGIN_F32: f32 = 1.0 / ((1u32 << 20) as f32);
 
     let mut hp_v = zero_f;
     let mut hq_v = zero_f;
     let mut hm_v = zero_f;
-    let mut best_delta = 0.0f32;
-    let mut best_sym = 0u8;
-    let mut best_delta_v = zero_f;
+    let mut best_f32_v = neg_one;
+    let mut deltas = [0.0f32; 256];
+    let mut active_chunks = 0u32;
 
     let mut i = 0usize;
     while i < 256 {
@@ -525,25 +573,44 @@ unsafe fn js_divergence_avx2(
             let lgm = unsafe { fast_log2_ps_avx2(_mm256_blendv_ps(one_f, m, m_any_ps)) };
             hm_v = _mm256_sub_ps(hm_v, _mm256_and_ps(m_any_ps, _mm256_mul_ps(m, lgm)));
 
-            let delta = _mm256_sub_ps(p, q);
-            let beat_v = _mm256_cmp_ps(delta, best_delta_v, _CMP_GT_OQ);
-            let mut beat = (_mm256_movemask_ps(beat_v) as u32) & 0xFF;
-            if beat != 0 {
-                let mut dl = [0.0f32; 8];
-                unsafe { _mm256_storeu_ps(dl.as_mut_ptr(), delta) };
-                while beat != 0 {
-                    let lane = beat.trailing_zeros() as usize;
-                    let d = dl[lane];
-                    if d > best_delta {
-                        best_delta = d;
-                        best_sym = (i + lane) as u8;
-                    }
-                    beat &= beat - 1;
-                }
-                best_delta_v = _mm256_set1_ps(best_delta);
-            }
+            let d_masked = _mm256_blendv_ps(neg_one, _mm256_sub_ps(p, q), m_any_ps);
+            best_f32_v = _mm256_max_ps(best_f32_v, d_masked);
+            unsafe { _mm256_storeu_ps(deltas.as_mut_ptr().add(i), d_masked) };
+            active_chunks |= 1u32 << (i >> 3);
         }
         i += 8;
+    }
+
+    let m128 = _mm_max_ps(
+        _mm256_castps256_ps128(best_f32_v),
+        _mm256_extractf128_ps::<1>(best_f32_v),
+    );
+    let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    let m32 = _mm_max_ss(m64, _mm_shuffle_ps::<0x55>(m64, m64));
+    let max_f32 = _mm_cvtss_f32(m32);
+    let mut best_delta = 0.0f64;
+    let mut best_sym = 0u8;
+    if max_f32 > -SURGE_MARGIN_F32 {
+        let thresh = _mm256_set1_ps((max_f32 - SURGE_MARGIN_F32).max(-SURGE_MARGIN_F32));
+        let mut ac = active_chunks;
+        while ac != 0 {
+            let chunk = ac.trailing_zeros() as usize;
+            ac &= ac - 1;
+            let base = chunk * 8;
+            let dv = unsafe { _mm256_loadu_ps(deltas.as_ptr().add(base)) };
+            let mut cand =
+                (_mm256_movemask_ps(_mm256_cmp_ps(dv, thresh, _CMP_GE_OQ)) as u32) & 0xFF;
+            while cand != 0 {
+                let lane = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let idx = base + lane;
+                let d = f64::from(p_counts[idx]) * inv_p_d - f64::from(q_counts[idx]) * inv_q_d;
+                if d > best_delta {
+                    best_delta = d;
+                    best_sym = idx as u8;
+                }
+            }
+        }
     }
 
     let hsum = |v: __m256| -> f32 {
@@ -560,8 +627,43 @@ unsafe fn js_divergence_avx2(
         current_h0: h_p.clamp(0.0, 8.0),
         baseline_h0: h_q.clamp(0.0, 8.0),
         top_surge_symbol: best_sym,
-        top_surge_prob_delta: best_delta.max(0.0),
+        top_surge_prob_delta: best_delta.max(0.0) as f32,
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn check_add_overflow_avx512(a: &[u32; 256], b: &[u32; 256]) -> bool {
+    use core::arch::x86_64::*;
+    let mut ovf = 0u16;
+    let mut i = 0usize;
+    while i < 256 {
+        let va = unsafe { _mm512_loadu_si512(a.as_ptr().add(i).cast::<__m512i>()) };
+        let vb = unsafe { _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>()) };
+        let sum = _mm512_add_epi32(va, vb);
+        ovf |= _mm512_cmplt_epu32_mask(sum, va);
+        i += 16;
+    }
+    ovf != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn check_add_overflow_avx2(a: &[u32; 256], b: &[u32; 256]) -> bool {
+    use core::arch::x86_64::*;
+    let sign = _mm256_set1_epi32(i32::MIN);
+    let mut ovf = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i < 256 {
+        let va = unsafe { _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>()) };
+        let vb = unsafe { _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>()) };
+        let sum = _mm256_add_epi32(va, vb);
+        // Unsigned `sum < va` <=> signed `(va ^ sign) > (sum ^ sign)`.
+        let lt = _mm256_cmpgt_epi32(_mm256_xor_si256(va, sign), _mm256_xor_si256(sum, sign));
+        ovf = _mm256_or_si256(ovf, lt);
+        i += 8;
+    }
+    _mm256_testz_si256(ovf, ovf) == 0
 }
 
 #[cfg(target_arch = "x86_64")]

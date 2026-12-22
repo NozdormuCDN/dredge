@@ -227,6 +227,7 @@ pub fn sync_mask_block(data_with_11b_lookahead: &[u8], count: usize, level: Simd
         count <= 64 && data_with_11b_lookahead.len() >= count + SYNC_LOOKAHEAD,
         "sync_mask_block requires count <= 64 and len >= count + 11"
     );
+    let level = dredge_simd::effective_simd_level(level);
 
     if level == SimdLevel::Scalar {
         return sync_mask_scalar(data_with_11b_lookahead, count);
@@ -566,6 +567,130 @@ unsafe fn sync_mask_64_avx512_ptr(ptr: *const u8) -> u64 {
     };
 
     (eval32(r0, r0_s8, m4_0, m4_1) as u64) | ((eval32(r1, r1_s8, m4_1, m4_2) as u64) << 32)
+}
+
+/// Scans `data[..valid_starts]` in 64-position blocks, invoking `on_block(base, mask)` for each.
+///
+/// On AVX-512BW+, keeps `r0 = rank32(base)` rolled across block boundaries so steady-state
+/// scanning computes only **2** `rank32` groups per 64 bytes instead of 3.
+#[inline]
+pub fn sync_scan_blocks<F>(data: &[u8], valid_starts: usize, level: SimdLevel, mut on_block: F)
+where
+    F: FnMut(usize, u64),
+{
+    let len = data.len();
+    if valid_starts == 0 || len <= SYNC_LOOKAHEAD {
+        return;
+    }
+    let eff = dredge_simd::effective_simd_level(level);
+    let mut base = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if eff >= SimdLevel::Avx512Bw && valid_starts >= 64 && len >= 99 {
+            base = unsafe { sync_scan_blocks_avx512(data, valid_starts, &mut on_block) };
+        }
+    }
+
+    while base < valid_starts {
+        let max_by_la = len.saturating_sub(base + SYNC_LOOKAHEAD);
+        if max_by_la == 0 {
+            break;
+        }
+        let count = (valid_starts - base).min(64).min(max_by_la);
+        let mask = sync_mask_block(&data[base..], count, eff);
+        on_block(base, mask);
+        base += count;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,popcnt")]
+unsafe fn sync_scan_blocks_avx512<F>(data: &[u8], valid_starts: usize, on_block: &mut F) -> usize
+where
+    F: FnMut(usize, u64),
+{
+    use core::arch::x86_64::*;
+
+    let ptr = data.as_ptr();
+    let len = data.len();
+    let mask_df_256 = _mm256_set1_epi8(0xDFu8 as i8);
+    let c0 = _mm512_set1_epi16(0x9E37u16 as i16);
+    let c1 = _mm512_set1_epi16(0x85EBu16 as i16);
+    let c2 = _mm512_set1_epi16(0xC2B2u16 as i16);
+    let c3 = _mm512_set1_epi16(0x27D4u16 as i16);
+    let max_non_per = _mm512_set1_epi16(0xFFFEu16 as i16);
+    let all_ones = _mm512_set1_epi16(-1i16);
+
+    let rank32 = |off: usize| -> __m512i {
+        // SAFETY: callers guarantee `off + 35 <= len`.
+        let (b0, b1, b2, b3) = unsafe {
+            (
+                _mm256_and_si256(
+                    _mm256_loadu_si256(ptr.add(off).cast::<__m256i>()),
+                    mask_df_256,
+                ),
+                _mm256_and_si256(
+                    _mm256_loadu_si256(ptr.add(off + 1).cast::<__m256i>()),
+                    mask_df_256,
+                ),
+                _mm256_and_si256(
+                    _mm256_loadu_si256(ptr.add(off + 2).cast::<__m256i>()),
+                    mask_df_256,
+                ),
+                _mm256_and_si256(
+                    _mm256_loadu_si256(ptr.add(off + 3).cast::<__m256i>()),
+                    mask_df_256,
+                ),
+            )
+        };
+        let u0 = _mm512_cvtepu8_epi16(b0);
+        let u1 = _mm512_cvtepu8_epi16(b1);
+        let u2 = _mm512_cvtepu8_epi16(b2);
+        let u3 = _mm512_cvtepu8_epi16(b3);
+
+        let h01 = _mm512_xor_si512(_mm512_mullo_epi16(u0, c0), _mm512_mullo_epi16(u1, c1));
+        let h23 = _mm512_xor_si512(_mm512_mullo_epi16(u2, c2), _mm512_mullo_epi16(u3, c3));
+        let h = _mm512_xor_si512(h01, h23);
+        let clamped = _mm512_min_epu16(h, max_non_per);
+        let per_mask = _mm512_cmpeq_epi16_mask(u0, u2) & _mm512_cmpeq_epi16_mask(u1, u3);
+        _mm512_mask_mov_epi16(clamped, per_mask, all_ones)
+    };
+
+    let mut base = 0usize;
+    let mut r0 = rank32(0);
+    // For each 64B block, `r1 = rank32(base + 32)` and `r2 = rank32(base + 64)` need `base + 99 <= len`.
+    while base + 64 <= valid_starts && base + 99 <= len {
+        let r1 = rank32(base + 32);
+        let r2 = rank32(base + 64);
+
+        let r0_s8 = _mm512_alignr_epi32::<4>(r1, r0);
+        let r1_s8 = _mm512_alignr_epi32::<4>(r2, r1);
+        let r2_s8 = _mm512_alignr_epi32::<4>(all_ones, r2);
+
+        let m2_0 = _mm512_min_epu16(r0, _mm512_alignr_epi8::<2>(r0_s8, r0));
+        let m2_1 = _mm512_min_epu16(r1, _mm512_alignr_epi8::<2>(r1_s8, r1));
+        let m2_2 = _mm512_min_epu16(r2, _mm512_alignr_epi8::<2>(r2_s8, r2));
+
+        let m4_0 = _mm512_min_epu16(m2_0, _mm512_alignr_epi32::<1>(m2_1, m2_0));
+        let m4_1 = _mm512_min_epu16(m2_1, _mm512_alignr_epi32::<1>(m2_2, m2_1));
+        let m4_2 = _mm512_min_epu16(m2_2, _mm512_alignr_epi32::<1>(all_ones, m2_2));
+
+        let m8_0 = _mm512_min_epu16(m4_0, _mm512_alignr_epi32::<2>(m4_1, m4_0));
+        let m9_0 = _mm512_min_epu16(m8_0, r0_s8);
+        let lo32 = _mm512_cmpneq_epi16_mask(m9_0, all_ones)
+            & (_mm512_cmpeq_epi16_mask(r0, m9_0) | _mm512_cmpeq_epi16_mask(r0_s8, m9_0));
+
+        let m8_1 = _mm512_min_epu16(m4_1, _mm512_alignr_epi32::<2>(m4_2, m4_1));
+        let m9_1 = _mm512_min_epu16(m8_1, r1_s8);
+        let hi32 = _mm512_cmpneq_epi16_mask(m9_1, all_ones)
+            & (_mm512_cmpeq_epi16_mask(r1, m9_1) | _mm512_cmpeq_epi16_mask(r1_s8, m9_1));
+
+        on_block(base, (lo32 as u64) | ((hi32 as u64) << 32));
+        r0 = r2;
+        base += 64;
+    }
+    base
 }
 
 #[cfg(target_arch = "aarch64")]

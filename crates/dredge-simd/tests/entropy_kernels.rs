@@ -623,3 +623,306 @@ fn vector_phase2_cross_isa_parity_and_boundaries() {
         );
     }
 }
+
+#[test]
+fn phase3_parity_regressions_sliding_jsd_short_and_charset() {
+    let levels = available_levels();
+
+    // 1. Sliding homogeneous skip off-by-one regressions (`aaab` and `aaa` + 31 `'b'`).
+    let mut case2 = vec![b'a', b'a', b'a'];
+    case2.extend_from_slice(&[b'b'; 31]);
+    for buf in [&b"aaab"[..], &case2[..]] {
+        let base_ext =
+            sliding_entropy_extrema_with_level(buf, 2, false, SimdLevel::Scalar).unwrap();
+        let base_ab = find_window_entropy_above_with_level(buf, 2, 0.5, false, SimdLevel::Scalar);
+        let base_bl = find_window_entropy_below_with_level(buf, 2, 0.5, false, SimdLevel::Scalar);
+        assert_eq!(base_ext.max_h0, 1.0);
+        assert_eq!(base_ext.max_offset, 2);
+        assert_eq!(base_ab.map(|x| x.0), Some(2));
+        for &lvl in &levels {
+            let ext = sliding_entropy_extrema_with_level(buf, 2, false, lvl).unwrap();
+            assert_eq!(ext.max_offset, base_ext.max_offset, "lvl={lvl:?}");
+            assert_eq!(ext.min_offset, base_ext.min_offset, "lvl={lvl:?}");
+            assert!((ext.max_h0 - base_ext.max_h0).abs() < 1e-5);
+            assert_eq!(
+                find_window_entropy_above_with_level(buf, 2, 0.5, false, lvl).map(|x| x.0),
+                base_ab.map(|x| x.0)
+            );
+            assert_eq!(
+                find_window_entropy_below_with_level(buf, 2, 0.5, false, lvl).map(|x| x.0),
+                base_bl.map(|x| x.0)
+            );
+        }
+    }
+
+    // 2. Multi-stream sliding extrema parity on 8 KiB random + tie-breaking.
+    let rand_8k = make_pseudo_random(8192, 0xCAFE_1234_5678_90AB);
+    for w in [64usize, 128, 256, 300] {
+        for caseless in [false, true] {
+            let base = sliding_entropy_extrema_with_level(&rand_8k, w, caseless, SimdLevel::Scalar)
+                .unwrap();
+            for &lvl in &levels {
+                let got = sliding_entropy_extrema_with_level(&rand_8k, w, caseless, lvl).unwrap();
+                assert_eq!(
+                    got.min_offset, base.min_offset,
+                    "w={w} ci={caseless} lvl={lvl:?}"
+                );
+                assert_eq!(
+                    got.max_offset, base.max_offset,
+                    "w={w} ci={caseless} lvl={lvl:?}"
+                );
+                assert!((got.min_h0 - base.min_h0).abs() < 1e-5);
+                assert!((got.max_h0 - base.max_h0).abs() < 1e-5);
+            }
+        }
+    }
+
+    // 3. Codex JSD `top_surge_symbol` counterexamples (small N=7 & large N>2^24).
+    let mut p7 = EntropyAccumulator::new();
+    let mut q7 = EntropyAccumulator::new();
+    p7.record_symbol_n(0, 1);
+    p7.record_symbol_n(1, 3);
+    p7.record_symbol_n(2, 3);
+    q7.record_symbol_n(1, 2);
+    q7.record_symbol_n(2, 5);
+    let base7 = p7.js_divergence_with_level(&q7, SimdLevel::Scalar);
+    for &lvl in &levels {
+        let got = p7.js_divergence_with_level(&q7, lvl);
+        assert_eq!(
+            got.top_surge_symbol, base7.top_surge_symbol,
+            "N=7 lvl={lvl:?}"
+        );
+        assert!((got.jsd - base7.jsd).abs() < 1e-5);
+    }
+
+    let mut pbig = EntropyAccumulator::new();
+    let mut qbig = EntropyAccumulator::new();
+    pbig.record_symbol_n(0, 16_777_216);
+    pbig.record_symbol_n(1, 16_777_217);
+    qbig.record_symbol_n(0, 1);
+    qbig.record_symbol_n(1, 1);
+    let base_big = pbig.js_divergence_with_level(&qbig, SimdLevel::Scalar);
+    for &lvl in &levels {
+        let got = pbig.js_divergence_with_level(&qbig, lvl);
+        assert_eq!(
+            got.top_surge_symbol, base_big.top_surge_symbol,
+            "N>2^24 lvl={lvl:?}"
+        );
+        assert!((got.jsd - base_big.jsd).abs() < 1e-5);
+    }
+
+    // 4. Short Shannon (`2..=32B`) with embedded 0x00, homogeneous exact 0.0, duplicates, unique.
+    for len in 2..=32usize {
+        let homo = vec![b'Z'; len];
+        let mut with_zero = vec![0u8; len];
+        with_zero[0] = b'A';
+        if len >= 3 {
+            with_zero[len - 1] = b'B';
+        }
+        let mut dup = vec![b'x'; len];
+        for (i, b) in dup.iter_mut().enumerate() {
+            *b = match i % 5 {
+                0 => 0,
+                1 => b'A',
+                2 => b'a',
+                3 => b'9',
+                _ => 0xFF,
+            };
+        }
+        for buf in [&homo[..], &with_zero[..], &dup[..]] {
+            for caseless in [false, true] {
+                let exp = ref_shannon_f64(buf, caseless) as f32;
+                for &lvl in &levels {
+                    let got = shannon_entropy_with_level(buf, caseless, lvl);
+                    if buf == homo.as_slice() {
+                        assert_eq!(got.to_bits(), 0, "homo len={len} lvl={lvl:?} got={got}");
+                    } else {
+                        assert!(
+                            (got - exp).abs() < 1e-5,
+                            "short len={len} ci={caseless} lvl={lvl:?}: {got} vs {exp}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Charset fast upper bound boundary tests (`98` printable ASCII + `\t\n\r`).
+    let mut text = b"GET /items?a=1&b=2\tHTTP/1.1\r\nHost: example.com\r\n\r\n".repeat(4);
+    for th in [6.15f32, 6.18, 6.60, 6.62, 6.80] {
+        for caseless in [false, true] {
+            let exp = ref_shannon_f64(&text, caseless) as f32 > th;
+            for &lvl in &levels {
+                assert_eq!(
+                    entropy_exceeds_threshold_with_level(&text, th, caseless, lvl),
+                    exp,
+                    "text th={th} ci={caseless} lvl={lvl:?}"
+                );
+            }
+        }
+    }
+    // Non-text byte at start, middle, and end must immediately disable text fast-path.
+    for pos in [0usize, text.len() / 2, text.len() - 1] {
+        let orig = text[pos];
+        text[pos] = 0xFF;
+        for &lvl in &levels {
+            let exp = ref_shannon_f64(&text, false) as f32 > 6.62;
+            assert_eq!(
+                entropy_exceeds_threshold_with_level(&text, 6.62, false, lvl),
+                exp
+            );
+        }
+        text[pos] = orig;
+    }
+
+    // 6. Probe fused GFNI path parity across lengths 16..=260 including 64, 128, 192, 256.
+    let probe_master = make_pseudo_random(300, 0x3141_5926_5358_9793);
+    for len in [
+        16usize, 31, 32, 48, 63, 64, 65, 96, 127, 128, 129, 191, 192, 255, 256, 260,
+    ] {
+        let s = &probe_master[..len];
+        let base_p = probe_packet_entropy_with_level(s, 0, len, SimdLevel::Scalar);
+        for &lvl in &levels {
+            let p = probe_packet_entropy_with_level(s, 0, len, lvl);
+            assert_eq!(
+                p.probe_class, base_p.probe_class,
+                "probe len={len} lvl={lvl:?}"
+            );
+            assert_eq!(p.ascii_class_mask, base_p.ascii_class_mask);
+            assert_eq!(p.ascii_prefix_len, base_p.ascii_prefix_len);
+            assert_eq!(p.max_ascii_run, base_p.max_ascii_run);
+            assert!((p.bits_per_byte - base_p.bits_per_byte).abs() < 1e-5);
+            assert!((p.nibble_h_hi - base_p.nibble_h_hi).abs() < 1e-5);
+            assert!((p.nibble_h_lo - base_p.nibble_h_lo).abs() < 1e-5);
+            assert!((p.min_xor_lag_h_upper - base_p.min_xor_lag_h_upper).abs() < 1e-5);
+        }
+    }
+
+    // 7. Exact 0.0 on homogeneous inputs across medium/long lengths and all levels,
+    // plus explicit Avx512Vbmi clamping safety check on non-AVX512 hosts.
+    let mut homo_check_lens: Vec<usize> = (33..=65).collect();
+    homo_check_lens.extend_from_slice(&[128, 511, 512, 513, 1024]);
+    for len in homo_check_lens {
+        let homo = vec![b'Q'; len];
+        for caseless in [false, true] {
+            for &lvl in &levels {
+                let h = shannon_entropy_with_level(&homo, caseless, lvl);
+                assert_eq!(
+                    h.to_bits(),
+                    0,
+                    "homo shannon len={len} ci={caseless} lvl={lvl:?} got={h}"
+                );
+                let prof = entropy_profile_with_level(&homo, caseless, lvl);
+                assert_eq!(
+                    prof.shannon_h0.to_bits(),
+                    0,
+                    "homo profile h0 len={len} ci={caseless} lvl={lvl:?} got={}",
+                    prof.shannon_h0
+                );
+                assert_eq!(
+                    prof.finite_sample_h0.to_bits(),
+                    0,
+                    "homo profile h_psi len={len} ci={caseless} lvl={lvl:?} got={}",
+                    prof.finite_sample_h0
+                );
+            }
+            // Explicit Avx512Vbmi call verifies effective_simd_level clamping prevents SIGILL.
+            assert_eq!(
+                shannon_entropy_with_level(&homo, caseless, SimdLevel::Avx512Vbmi).to_bits(),
+                0
+            );
+            let prof_max = entropy_profile_with_level(&homo, caseless, SimdLevel::Avx512Vbmi);
+            assert_eq!(prof_max.shannon_h0.to_bits(), 0);
+            assert_eq!(prof_max.finite_sample_h0.to_bits(), 0);
+        }
+    }
+    let _ = shannon_entropy_slices(
+        &probe_master[..128],
+        &probe_master[128..256],
+        false,
+        SimdLevel::Avx512Vbmi,
+    );
+    let _ = entropy_profile_sampled_with_level(
+        &probe_master,
+        0,
+        128,
+        128,
+        false,
+        SimdLevel::Avx512Vbmi,
+    );
+    let _ =
+        find_window_entropy_above_with_level(&probe_master, 32, 6.0, false, SimdLevel::Avx512Vbmi);
+    let _ =
+        find_window_entropy_below_with_level(&probe_master, 32, 2.0, false, SimdLevel::Avx512Vbmi);
+
+    // 8. Codex audit counterexamples:
+    // (a) 8,271B skewed histogram (0x00 x 5211, 0x01..=0xFF x 12): Q8.8 + threshold parity.
+    let mut skewed = vec![0u8; 5211];
+    for b in 1u8..=255 {
+        skewed.extend(std::iter::repeat_n(b, 12));
+    }
+    assert_eq!(skewed.len(), 8271);
+    let scalar_skew_exceeds =
+        entropy_exceeds_threshold_with_level(&skewed, 3.90824, false, SimdLevel::Scalar);
+    for &lvl in &levels {
+        assert_eq!(
+            entropy_exceeds_threshold_with_level(&skewed, 3.90824, false, lvl),
+            scalar_skew_exceeds,
+            "skewed 8271B threshold parity lvl={lvl:?}"
+        );
+    }
+
+    // (b) 40B 8-symbol sample: GFNI probe class must match Scalar bit-for-bit.
+    let forty = [0u8, 1, 2, 3, 4, 5, 6, 7].repeat(5);
+    let base_40 = probe_packet_entropy_with_level(&forty, 0, forty.len(), SimdLevel::Scalar);
+    for &lvl in &levels {
+        let p40 = probe_packet_entropy_with_level(&forty, 0, forty.len(), lvl);
+        assert_eq!(
+            p40.probe_class, base_40.probe_class,
+            "40B probe class lvl={lvl:?}"
+        );
+        assert_eq!(
+            p40.h0_upper_bound.to_bits(),
+            base_40.h0_upper_bound.to_bits(),
+            "40B h0_upper_bound bits lvl={lvl:?}"
+        );
+    }
+
+    // (c) 8B single-window threshold parity ("aaaaaaab", W=8, th=0.54356444).
+    let single_w = b"aaaaaaab";
+    let base_ab =
+        find_window_entropy_above_with_level(single_w, 8, 0.54356444, false, SimdLevel::Scalar);
+    let base_bl =
+        find_window_entropy_below_with_level(single_w, 8, 0.54356444, false, SimdLevel::Scalar);
+    for &lvl in &levels {
+        assert_eq!(
+            find_window_entropy_above_with_level(single_w, 8, 0.54356444, false, lvl).is_some(),
+            base_ab.is_some(),
+            "8B above lvl={lvl:?}"
+        );
+        assert_eq!(
+            find_window_entropy_below_with_level(single_w, 8, 0.54356444, false, lvl).is_some(),
+            base_bl.is_some(),
+            "8B below lvl={lvl:?}"
+        );
+    }
+
+    // (d) Homogeneous sliding window (W=6 on 7B "aaaaaaa") must yield exact 0.0 and never > 0.0.
+    let homo7 = b"aaaaaaa";
+    for &lvl in &levels {
+        let rep = sliding_entropy_extrema_with_level(homo7, 6, false, lvl).unwrap();
+        assert_eq!(rep.min_h0.to_bits(), 0, "homo7 min_h0 lvl={lvl:?}");
+        assert_eq!(rep.max_h0.to_bits(), 0, "homo7 max_h0 lvl={lvl:?}");
+        assert_eq!(
+            find_window_entropy_above_with_level(homo7, 6, 0.0, false, lvl),
+            None,
+            "homo7 above 0.0 lvl={lvl:?}"
+        );
+        let prof = entropy_profile_with_level(homo7, false, lvl);
+        assert_eq!(
+            prof.class_cond_h1.to_bits(),
+            0,
+            "homo7 class_cond_h1 lvl={lvl:?}"
+        );
+    }
+}

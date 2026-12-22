@@ -4,7 +4,7 @@ use dredge::entropy::{
 };
 use dredge::{
     Arch, Block, Compiler, Database, ExprExt, MatchEvent, Pattern, PatternFlags, PatternId,
-    ScanControl, SimdLevel, SomHorizon, Streaming, Vectored, host_platform,
+    Platform, ScanControl, SimdLevel, SomHorizon, Streaming, Vectored, host_platform,
 };
 use dredge_syntax::ValidationError;
 
@@ -259,6 +259,62 @@ fn sync_complexity_caseless_swar_boundaries_and_isa_parity() {
             sync_structural_complexity_with_level(&rand_64k, false, lvl),
             base_rand,
             "random 64K parity lvl={lvl:?}"
+        );
+    }
+}
+
+#[test]
+fn q8_boundary_8271b_skewed_histogram_report_deliverer_parity() {
+    let host = host_platform();
+    let mut levels = vec![SimdLevel::Scalar];
+    if host.arch == Arch::X86_64 {
+        for lvl in [
+            SimdLevel::Sse42,
+            SimdLevel::Avx2,
+            SimdLevel::Avx512Bw,
+            SimdLevel::Avx512Vbmi,
+        ] {
+            if lvl <= host.simd_level {
+                levels.push(lvl);
+            }
+        }
+    }
+
+    // Codex counterexample: 8,271B skewed payload (0x00 x 5211, 0x01..=0xFF x 12).
+    // At min_q8 = 1001, Scalar rounds to 1000 (reject) while raw SIMD rounds to 1001 (accept).
+    let mut payload = vec![0u8; 5211];
+    for b in 1u8..=255 {
+        payload.extend(std::iter::repeat_n(b, 12));
+    }
+    assert_eq!(payload.len(), 8271);
+
+    let pats = [Pattern::literal(1, &[0xFF; 12], PatternFlags::empty())
+        .with_ext(ExprExt::default().with_min_entropy(1001.0 / 256.0))];
+
+    let run = |lvl: SimdLevel| -> Vec<MatchEvent> {
+        let db = Compiler::new()
+            .with_platform(Platform {
+                arch: host.arch,
+                simd_level: lvl,
+            })
+            .compile_block(&pats)
+            .unwrap();
+        let mut scratch = db.alloc_scratch();
+        let mut hits = Vec::new();
+        db.scan(&payload, &mut scratch, |ev| {
+            hits.push(ev);
+            ScanControl::Continue
+        })
+        .unwrap();
+        hits
+    };
+
+    let base = run(SimdLevel::Scalar);
+    for &lvl in &levels {
+        assert_eq!(
+            run(lvl),
+            base,
+            "Q8.8 8271B ReportDeliverer parity lvl={lvl:?}"
         );
     }
 }

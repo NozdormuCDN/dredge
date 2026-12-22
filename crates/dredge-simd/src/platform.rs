@@ -136,16 +136,20 @@ pub fn host_platform() -> Platform {
     *HOST.get_or_init(detect_host_platform)
 }
 
-/// Returns `true` when the host CPU supports the full AVX-512 IceLake / Zen4 entropy
-/// feature set (`avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`, `avx512vbmi`,
-/// `avx512bitalg`, and `avx512vpopcntdq`).
+/// Cached runtime SIMD feature flags used to guard specialized kernels safely.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HostSimdCaps {
+    pub icelake: bool,
+    pub gfni: bool,
+}
+
 #[inline]
-pub fn host_has_avx512_icelake() -> bool {
+pub(crate) fn host_simd_caps() -> HostSimdCaps {
     #[cfg(target_arch = "x86_64")]
     {
-        static HAS_ICELAKE: OnceLock<bool> = OnceLock::new();
-        *HAS_ICELAKE.get_or_init(|| {
-            std::arch::is_x86_feature_detected!("avx512f")
+        static CAPS: OnceLock<HostSimdCaps> = OnceLock::new();
+        *CAPS.get_or_init(|| {
+            let icelake = std::arch::is_x86_feature_detected!("avx512f")
                 && std::arch::is_x86_feature_detected!("avx512bw")
                 && std::arch::is_x86_feature_detected!("avx512vl")
                 && std::arch::is_x86_feature_detected!("avx512dq")
@@ -153,10 +157,52 @@ pub fn host_has_avx512_icelake() -> bool {
                 && std::arch::is_x86_feature_detected!("avx512vbmi")
                 && std::arch::is_x86_feature_detected!("avx512bitalg")
                 && std::arch::is_x86_feature_detected!("avx512vpopcntdq")
+                && std::arch::is_x86_feature_detected!("popcnt");
+            let gfni = icelake && std::arch::is_x86_feature_detected!("gfni");
+            HostSimdCaps { icelake, gfni }
         })
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        false
+        HostSimdCaps {
+            icelake: false,
+            gfni: false,
+        }
     }
+}
+
+/// Clamps a caller-requested [`SimdLevel`] to the capabilities supported by the host CPU.
+///
+/// Guarantees that safe `*_with_level` entrypoints never invoke unsupported `#[target_feature]`
+/// functions while allowing callers to benchmark lower levels (e.g. `Avx2` or pure `Avx512Bw`)
+/// accurately on newer CPUs.
+#[inline]
+#[must_use]
+pub fn effective_simd_level(requested: SimdLevel) -> SimdLevel {
+    if requested == SimdLevel::Scalar {
+        return SimdLevel::Scalar;
+    }
+    let host = host_platform();
+    if host.simd_level == SimdLevel::Scalar {
+        SimdLevel::Scalar
+    } else if requested <= host.simd_level {
+        requested
+    } else {
+        host.simd_level
+    }
+}
+
+/// Returns `true` when the host CPU supports the full AVX-512 IceLake / Zen4 entropy
+/// feature set (`avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`, `avx512vbmi`,
+/// `avx512bitalg`, `avx512vpopcntdq`, and `popcnt`).
+#[inline]
+pub fn host_has_avx512_icelake() -> bool {
+    host_simd_caps().icelake
+}
+
+/// Returns `true` when the host CPU supports [`host_has_avx512_icelake`] plus `gfni`
+/// for direct `VGF2P8AFFINEQB` bit-matrix byte-histogram accumulation.
+#[inline]
+pub fn host_has_avx512_gfni() -> bool {
+    host_simd_caps().gfni
 }

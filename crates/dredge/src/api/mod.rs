@@ -431,10 +431,20 @@ where
             };
             let start = raw_start.min(to);
             let (s1, s2) = self.slice_span(start, to);
-            let h = dredge_simd::entropy::shannon_entropy_slices(s1, s2, false, self.simd_level);
-            let h_q8 = dredge_simd::entropy::clamp_entropy_to_q8(h);
+            let mut h =
+                dredge_simd::entropy::shannon_entropy_slices(s1, s2, false, self.simd_level);
+            let mut h_q8 = dredge_simd::entropy::clamp_entropy_to_q8(h);
             let min_q8 = (rep.role_id & 0xFFFF) as u16;
             let max_q8 = (rep.role_id >> 16) as u16;
+            // Re-verify with Scalar reference whenever the quantized Q8.8 value sits within
+            // ±1 of either rule bound, guaranteeing exact cross-ISA match decisions even on
+            // maximally skewed 256-bin histograms.
+            if self.simd_level != SimdLevel::Scalar
+                && (h_q8.abs_diff(min_q8) <= 1 || h_q8.abs_diff(max_q8) <= 1)
+            {
+                h = dredge_simd::entropy::shannon_entropy_slices(s1, s2, false, SimdLevel::Scalar);
+                h_q8 = dredge_simd::entropy::clamp_entropy_to_q8(h);
+            }
             if h_q8 < min_q8 || h_q8 > max_q8 {
                 return (true, None);
             }

@@ -73,6 +73,7 @@ impl ShuftiMask {
         if haystack.is_empty() {
             return None;
         }
+        let level = crate::platform::effective_simd_level(level);
         #[cfg(target_arch = "x86_64")]
         {
             match level {
@@ -116,10 +117,14 @@ impl ShuftiMask {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if level >= SimdLevel::Avx2 && haystack.len() >= 32 {
+            let eff = crate::platform::effective_simd_level(level);
+            if eff >= SimdLevel::Avx512Bw && haystack.len() >= 64 {
+                return unsafe { self.rfind_avx512(haystack) };
+            }
+            if eff >= SimdLevel::Avx2 && haystack.len() >= 32 {
                 return unsafe { self.rfind_avx2(haystack) };
             }
-            if level >= SimdLevel::Sse42 && haystack.len() >= 16 {
+            if eff >= SimdLevel::Sse42 && haystack.len() >= 16 {
                 return unsafe { self.rfind_sse42(haystack) };
             }
         }
@@ -289,6 +294,26 @@ impl ShuftiMask {
         let ptr = haystack.as_ptr();
         let len = haystack.len();
         let mut i = 0usize;
+        // 2× unrolled 128B loop reduces branch overhead on no-match scans.
+        while i + 128 <= len {
+            let c0 = unsafe { _mm512_loadu_si512(ptr.add(i) as *const __m512i) };
+            let c1 = unsafe { _mm512_loadu_si512(ptr.add(i + 64) as *const __m512i) };
+            let lo0 = _mm512_shuffle_epi8(v_lo, _mm512_and_si512(c0, low_mask));
+            let hi0 =
+                _mm512_shuffle_epi8(v_hi, _mm512_and_si512(_mm512_srli_epi16(c0, 4), low_mask));
+            let lo1 = _mm512_shuffle_epi8(v_lo, _mm512_and_si512(c1, low_mask));
+            let hi1 =
+                _mm512_shuffle_epi8(v_hi, _mm512_and_si512(_mm512_srli_epi16(c1, 4), low_mask));
+            let m0 = _mm512_test_epi8_mask(lo0, hi0);
+            let m1 = _mm512_test_epi8_mask(lo1, hi1);
+            if (m0 | m1) != 0 {
+                if m0 != 0 {
+                    return Some(i + m0.trailing_zeros() as usize);
+                }
+                return Some(i + 64 + m1.trailing_zeros() as usize);
+            }
+            i += 128;
+        }
         while i + 64 <= len {
             let c = unsafe { _mm512_loadu_si512(ptr.add(i) as *const __m512i) };
             let lo = _mm512_shuffle_epi8(v_lo, _mm512_and_si512(c, low_mask));
@@ -307,6 +332,41 @@ impl ShuftiMask {
             let non_zero = _mm512_test_epi8_mask(lo, hi);
             if non_zero != 0 {
                 return Some(tail + non_zero.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn rfind_avx512(&self, haystack: &[u8]) -> Option<usize> {
+        use core::arch::x86_64::*;
+        let lo128 = unsafe { _mm_loadu_si128(self.lo.as_ptr() as *const __m128i) };
+        let hi128 = unsafe { _mm_loadu_si128(self.hi.as_ptr() as *const __m128i) };
+        let v_lo = _mm512_broadcast_i32x4(lo128);
+        let v_hi = _mm512_broadcast_i32x4(hi128);
+        let low_mask = _mm512_set1_epi8(0x0F);
+        let ptr = haystack.as_ptr();
+        let mut end = haystack.len();
+        while end >= 64 {
+            let pos = end - 64;
+            let c = unsafe { _mm512_loadu_si512(ptr.add(pos) as *const __m512i) };
+            let lo = _mm512_shuffle_epi8(v_lo, _mm512_and_si512(c, low_mask));
+            let hi = _mm512_shuffle_epi8(v_hi, _mm512_and_si512(_mm512_srli_epi16(c, 4), low_mask));
+            let non_zero = _mm512_test_epi8_mask(lo, hi);
+            if non_zero != 0 {
+                return Some(pos + (63 - non_zero.leading_zeros() as usize));
+            }
+            end -= 64;
+        }
+        if end > 0 {
+            let valid = (1u64 << end) - 1;
+            let c = unsafe { _mm512_maskz_loadu_epi8(valid, ptr.cast()) };
+            let lo = _mm512_shuffle_epi8(v_lo, _mm512_and_si512(c, low_mask));
+            let hi = _mm512_shuffle_epi8(v_hi, _mm512_and_si512(_mm512_srli_epi16(c, 4), low_mask));
+            let non_zero = _mm512_test_epi8_mask(lo, hi) & valid;
+            if non_zero != 0 {
+                return Some(63 - non_zero.leading_zeros() as usize);
             }
         }
         None

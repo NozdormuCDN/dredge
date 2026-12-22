@@ -158,6 +158,17 @@ fn flood_detector_tracks_run_boundaries() {
         assert_eq!(end_ci, 185);
     }
 
+    // Long aligned flood test (> 256B exercises 4× ZMM aligned loop in flood_avx512).
+    for start in 0..70usize {
+        let mut long = vec![b'q'; 700];
+        long[610] = b'Q';
+        long[690] = b'!';
+        for &lvl in &levels {
+            assert_eq!(detect_flood_end(&long, start, false, lvl), 610);
+            assert_eq!(detect_flood_end(&long, start, true, lvl), 690);
+        }
+    }
+
     let Platform { simd_level, .. } = host_platform();
     assert!(levels.contains(&simd_level));
 }

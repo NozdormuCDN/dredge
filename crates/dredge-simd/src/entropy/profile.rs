@@ -4,17 +4,17 @@
 //!   sparse `c > 1` SIMD reduction.
 
 use crate::entropy::math::{
-    DELTA_C_LOG2_C_64, LOG2_SMALL, c_harmonic_div_ln2, c_log2_c, expected_uniform_entropy,
-    fast_log2_f32, fast_log2_u32, fold_ascii_byte, harmonic_div_ln2,
+    LOG2_SMALL, c_harmonic_div_ln2, c_log2_c, expected_uniform_entropy, fast_log2_f32,
+    fast_log2_u32, fold_ascii_byte, harmonic_div_ln2,
 };
 use crate::entropy::probe::{
     ASCII_CLASS_B64_URL, ASCII_CLASS_DIGIT, ASCII_CLASS_HIGH_BIT, ASCII_CLASS_INJECT_META,
     ASCII_CLASS_LOWER, ASCII_CLASS_LUT, ASCII_CLASS_OTHER_PUNCT, ASCII_CLASS_SPACE_CTRL,
     ASCII_CLASS_UPPER,
 };
+use crate::platform::{SimdLevel, effective_simd_level, host_platform};
 #[cfg(target_arch = "x86_64")]
-use crate::platform::host_has_avx512_icelake;
-use crate::platform::{SimdLevel, host_platform};
+use crate::platform::{host_has_avx512_gfni, host_has_avx512_icelake};
 
 /// Multi-dimensional entropy profile computed from a single histogram reduction pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -111,11 +111,28 @@ pub fn shannon_entropy_with_level(data: &[u8], caseless: bool, level: SimdLevel)
     if data.len() <= 64 {
         return short_shannon_with_level(data, caseless, level);
     }
-    if data.len() >= 512 && crate::flood::detect_flood_end(data, 0, caseless, level) == data.len() {
-        return 0.0;
+    shannon_entropy_long_with_level(data, caseless, level)
+}
+
+/// Extracted out-of-line so `shannon_entropy(<= 64B)` never reserves the 4–8 KiB bank
+/// stack frame or triggers stack probes on short WAF tokens.
+#[inline(never)]
+fn shannon_entropy_long_with_level(data: &[u8], caseless: bool, level: SimdLevel) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    let eff = effective_simd_level(level);
+    #[cfg(not(target_arch = "x86_64"))]
+    let eff = level;
+
+    if data.len() >= 512 {
+        let prefix_end = crate::flood::detect_flood_end(data, 0, caseless, eff);
+        if prefix_end == data.len() {
+            return 0.0;
+        }
+        let hist = build_histogram_with_prefix(data, caseless, eff, prefix_end);
+        return reduce_shannon_with_level(&hist, data.len(), eff);
     }
-    let hist = build_histogram_with_level(data, caseless, level);
-    reduce_shannon_with_level(&hist, data.len(), level)
+    let hist = build_histogram_with_level(data, caseless, eff);
+    reduce_shannon_with_level(&hist, data.len(), eff)
 }
 
 /// Computes exact first-order Shannon entropy across two contiguous slices without heap
@@ -123,6 +140,7 @@ pub fn shannon_entropy_with_level(data: &[u8], caseless: bool, level: SimdLevel)
 #[inline]
 #[must_use]
 pub fn shannon_entropy_slices(a: &[u8], b: &[u8], caseless: bool, level: SimdLevel) -> f32 {
+    let level = effective_simd_level(level);
     if a.is_empty() {
         return shannon_entropy_with_level(b, caseless, level);
     }
@@ -156,6 +174,7 @@ pub fn entropy_profile(data: &[u8], caseless: bool) -> EntropyProfile {
 /// Computes the full multi-dimensional [`EntropyProfile`] with an explicit [`SimdLevel`].
 #[must_use]
 pub fn entropy_profile_with_level(data: &[u8], caseless: bool, level: SimdLevel) -> EntropyProfile {
+    let level = effective_simd_level(level);
     if data.is_empty() {
         return EntropyProfile::default();
     }
@@ -232,6 +251,7 @@ pub fn entropy_profile_sampled_with_level(
     caseless: bool,
     level: SimdLevel,
 ) -> EntropyProfile {
+    let level = effective_simd_level(level);
     let start = skip.min(data.len());
     let body = &data[start..];
     if body.is_empty() {
@@ -380,12 +400,19 @@ fn finalize_class_cond_h1(trans: &[[u32; 4]; 4]) -> f32 {
             continue;
         }
         let mut inner = 0.0f32;
+        let mut single_succ = false;
         for &c in &trans[i] {
+            if c == rs {
+                single_succ = true;
+                break;
+            }
             if c > 1 {
                 inner += c_log2_c(c);
             }
         }
-        h_sum += (rs as f32) * fast_log2_u32(rs) - inner;
+        if !single_succ {
+            h_sum += (rs as f32) * fast_log2_u32(rs) - inner;
+        }
     }
     (h_sum / (total as f32)).clamp(0.0, 2.0)
 }
@@ -396,6 +423,41 @@ fn compute_class_cond_h1_with_level(data: &[u8], caseless: bool, level: SimdLeve
     accumulate_transitions_with_level(&mut trans, data, caseless, level);
     finalize_class_cond_h1(&trans)
 }
+
+#[cfg(target_arch = "x86_64")]
+const fn build_coarse_class_lut_128(caseless: bool) -> [u8; 128] {
+    let mut t = [3u8; 128];
+    let mut i = 0u8;
+    while i < 128 {
+        t[i as usize] = if i >= b'a' && i <= b'z' {
+            0
+        } else if i >= b'A' && i <= b'Z' {
+            if caseless { 0 } else { 1 }
+        } else if i >= b'0' && i <= b'9' {
+            2
+        } else {
+            3
+        };
+        i += 1;
+    }
+    t
+}
+
+#[cfg(target_arch = "x86_64")]
+const COARSE_CLASS_LUT_CS: [u8; 128] = build_coarse_class_lut_128(false);
+#[cfg(target_arch = "x86_64")]
+const COARSE_CLASS_LUT_CI: [u8; 128] = build_coarse_class_lut_128(true);
+
+#[cfg(target_arch = "x86_64")]
+const SHIFT1_64_IDX: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        t[i] = (i as u8) + 1;
+        i += 1;
+    }
+    t
+};
 
 #[inline]
 fn accumulate_transitions_with_level(
@@ -409,15 +471,20 @@ fn accumulate_transitions_with_level(
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if level >= SimdLevel::Avx512Bw && data.len() >= 65 {
-            if host_has_avx512_icelake() {
-                unsafe { accumulate_transitions_avx512_icelake(trans, data, caseless) };
-                return;
-            }
+        let eff = effective_simd_level(level);
+        if eff >= SimdLevel::Avx512Vbmi && data.len() >= 129 && host_has_avx512_gfni() {
+            unsafe { accumulate_transitions_avx512_gfni(trans, data, caseless) };
+            return;
+        }
+        if eff >= SimdLevel::Avx512Vbmi && data.len() >= 65 && host_has_avx512_icelake() {
+            unsafe { accumulate_transitions_avx512_icelake(trans, data, caseless) };
+            return;
+        }
+        if eff >= SimdLevel::Avx512Bw && data.len() >= 65 {
             unsafe { accumulate_transitions_avx512_bw(trans, data, caseless) };
             return;
         }
-        if level >= SimdLevel::Avx2 && data.len() >= 33 {
+        if eff >= SimdLevel::Avx2 && data.len() >= 33 {
             unsafe { accumulate_transitions_avx2(trans, data, caseless) };
             return;
         }
@@ -426,8 +493,99 @@ fn accumulate_transitions_with_level(
     accumulate_transitions(trans, data, caseless);
 }
 
+/// Rolling single-pass `class_cond_h1`: classifies each 64B block once via pre-folded 128B
+/// `VPERMI2B` table and feeds transitions into a 2-ZMM direct GFNI byte accumulator.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512bitalg")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512bitalg,gfni,popcnt")]
+unsafe fn accumulate_transitions_avx512_gfni(
+    trans: &mut [[u32; 4]; 4],
+    data: &[u8],
+    caseless: bool,
+) {
+    use crate::entropy::simd_hist16::{
+        GFNI_TRANSPOSE_BASIS, LUT_0_7_16, LUT_8_15_16, TRANSPOSE_QWORD_IDX,
+        pack_u64_pair_to_u32_zmm, reduce_gfni_pair_add_u64,
+    };
+    use core::arch::x86_64::*;
+
+    let tbl = if caseless {
+        &COARSE_CLASS_LUT_CI
+    } else {
+        &COARSE_CLASS_LUT_CS
+    };
+    let cls_lut0 = unsafe { _mm512_loadu_si512(tbl.as_ptr().cast::<__m512i>()) };
+    let cls_lut1 = unsafe { _mm512_loadu_si512(tbl.as_ptr().add(64).cast::<__m512i>()) };
+    let three = _mm512_set1_epi8(3);
+    let sh1_idx = unsafe { _mm512_loadu_si512(SHIFT1_64_IDX.as_ptr().cast::<__m512i>()) };
+    let lut_lo = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_0_7_16.as_ptr().cast()) });
+    let lut_hi = _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(LUT_8_15_16.as_ptr().cast()) });
+    let basis = _mm512_set1_epi64(GFNI_TRANSPOSE_BASIS);
+    let tr_idx = unsafe { _mm512_loadu_si512(TRANSPOSE_QWORD_IDX.as_ptr().cast::<__m512i>()) };
+    let zero = _mm512_setzero_si512();
+
+    let classify = |v: __m512i| -> __m512i {
+        let is_high = _mm512_movepi8_mask(v);
+        let c = _mm512_permutex2var_epi8(cls_lut0, v, cls_lut1);
+        _mm512_mask_mov_epi8(c, is_high, three)
+    };
+
+    let mut acc_lo = zero;
+    let mut acc_hi = zero;
+    let mut tot_lo = zero;
+    let mut tot_hi = zero;
+    let mut batch = 0u32;
+
+    let ptr = data.as_ptr();
+    let len = data.len();
+    let mut c_curr = classify(unsafe { _mm512_loadu_si512(ptr.cast::<__m512i>()) });
+    let mut i = 0usize;
+
+    while i + 128 <= len {
+        let c_next = classify(unsafe { _mm512_loadu_si512(ptr.add(i + 64).cast::<__m512i>()) });
+        let c_shifted = _mm512_permutex2var_epi8(c_curr, sh1_idx, c_next);
+        let pair = _mm512_or_si512(_mm512_slli_epi16(c_curr, 2), c_shifted);
+        let p_lo = _mm512_shuffle_epi8(lut_lo, pair);
+        let p_hi = _mm512_shuffle_epi8(lut_hi, pair);
+        acc_lo = _mm512_add_epi8(
+            acc_lo,
+            _mm512_popcnt_epi8(_mm512_gf2p8affine_epi64_epi8::<0>(basis, p_lo)),
+        );
+        acc_hi = _mm512_add_epi8(
+            acc_hi,
+            _mm512_popcnt_epi8(_mm512_gf2p8affine_epi64_epi8::<0>(basis, p_hi)),
+        );
+        batch += 1;
+        if batch == 31 {
+            unsafe {
+                reduce_gfni_pair_add_u64(acc_lo, acc_hi, tr_idx, zero, &mut tot_lo, &mut tot_hi);
+            }
+            acc_lo = zero;
+            acc_hi = zero;
+            batch = 0;
+        }
+        c_curr = c_next;
+        i += 64;
+    }
+
+    if batch != 0 {
+        unsafe {
+            reduce_gfni_pair_add_u64(acc_lo, acc_hi, tr_idx, zero, &mut tot_lo, &mut tot_hi);
+        }
+    }
+
+    let flat_z = unsafe { pack_u64_pair_to_u32_zmm(tot_lo, tot_hi) };
+    let mut flat = [0u32; 16];
+    unsafe { _mm512_storeu_si512(flat.as_mut_ptr().cast::<__m512i>(), flat_z) };
+    for r in 0..4 {
+        for c in 0..4 {
+            trans[r][c] += flat[(r << 2) | c];
+        }
+    }
+    accumulate_transitions(trans, &data[i..], caseless);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512bitalg,popcnt")]
 unsafe fn accumulate_transitions_avx512_icelake(
     trans: &mut [[u32; 4]; 4],
     data: &[u8],
@@ -486,7 +644,7 @@ unsafe fn accumulate_transitions_avx512_icelake(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
+#[target_feature(enable = "avx512f,avx512bw,popcnt")]
 unsafe fn accumulate_transitions_avx512_bw(trans: &mut [[u32; 4]; 4], data: &[u8], caseless: bool) {
     use crate::entropy::simd_hist16::{Hist16Acc512, LUT_0_7_16, LUT_8_15_16, fold_ascii_avx512};
     use core::arch::x86_64::*;
@@ -541,7 +699,7 @@ unsafe fn accumulate_transitions_avx512_bw(trans: &mut [[u32; 4]; 4], data: &[u8
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt")]
 unsafe fn accumulate_transitions_avx2(trans: &mut [[u32; 4]; 4], data: &[u8], caseless: bool) {
     use crate::entropy::simd_hist16::{Hist16Acc256, LUT_0_7_16, LUT_8_15_16, fold_ascii_avx2};
     use core::arch::x86_64::*;
@@ -617,19 +775,26 @@ fn short_shannon_with_level(data: &[u8], caseless: bool, level: SimdLevel) -> f3
 
     #[cfg(target_arch = "x86_64")]
     {
-        if level >= SimdLevel::Avx512Bw {
-            if len <= 16 && host_has_avx512_icelake() {
+        let eff = effective_simd_level(level);
+        if eff >= SimdLevel::Avx512Vbmi && host_has_avx512_icelake() {
+            if len <= 16 {
                 // SAFETY: IceLake feature set checked above; `len <= 16`.
-                return unsafe { short_shannon_icelake_16(data, caseless) };
+                return unsafe { short_shannon_full_mult_16(data, caseless) };
             }
-            // SAFETY: `level` guarantees AVX-512F + AVX-512BW support.
+            if len <= 32 {
+                // SAFETY: IceLake feature set checked above; `len <= 32`.
+                return unsafe { short_shannon_full_mult_32(data, caseless) };
+            }
+        }
+        if eff >= SimdLevel::Avx512Bw {
+            // SAFETY: `eff` guarantees AVX-512F + AVX-512BW + POPCNT support.
             return unsafe { short_shannon_avx512_bw(data, caseless) };
         }
-        if level >= SimdLevel::Avx2 {
-            // SAFETY: `level` guarantees AVX2 support.
+        if eff >= SimdLevel::Avx2 {
+            // SAFETY: `eff` guarantees AVX2 + POPCNT support.
             return unsafe { short_shannon_avx2(data, caseless) };
         }
-        if level >= SimdLevel::Sse42 {
+        if eff >= SimdLevel::Sse42 {
             let mut buf = [0u8; 64];
             if caseless {
                 for (i, &b) in data.iter().enumerate() {
@@ -674,6 +839,9 @@ fn short_shannon_scalar(buf: &[u8; 64], len: usize) -> f32 {
             scan &= scan - 1;
         }
         let c = eq.count_ones();
+        if c as usize == len {
+            return 0.0;
+        }
         if c > 1 {
             sum_cl2 += c_log2_c(c);
         }
@@ -683,8 +851,66 @@ fn short_shannon_scalar(buf: &[u8; 64], len: usize) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512cd,avx512vpopcntdq")]
-unsafe fn short_shannon_icelake_16(data: &[u8], caseless: bool) -> f32 {
+const fn build_rot16_quad(k: usize) -> [u8; 64] {
+    let mut t = [0u8; 64];
+    let mut q = 0usize;
+    while q < 4 {
+        let r = k * 4 + q;
+        let mut j = 0usize;
+        while j < 16 {
+            t[q * 16 + j] = ((j + r) & 15) as u8;
+            j += 1;
+        }
+        q += 1;
+    }
+    t
+}
+
+#[cfg(target_arch = "x86_64")]
+const ROT16_QUAD_IDX: [[u8; 64]; 4] = [
+    build_rot16_quad(0),
+    build_rot16_quad(1),
+    build_rot16_quad(2),
+    build_rot16_quad(3),
+];
+
+#[cfg(target_arch = "x86_64")]
+const fn build_rot32_pair(k: usize) -> [u8; 64] {
+    let mut t = [0u8; 64];
+    let mut j = 0usize;
+    while j < 32 {
+        t[j] = ((j + k) & 31) as u8;
+        t[32 + j] = ((j + k + 16) & 31) as u8;
+        j += 1;
+    }
+    t
+}
+
+#[cfg(target_arch = "x86_64")]
+const ROT32_PAIR_IDX: [[u8; 64]; 16] = [
+    build_rot32_pair(0),
+    build_rot32_pair(1),
+    build_rot32_pair(2),
+    build_rot32_pair(3),
+    build_rot32_pair(4),
+    build_rot32_pair(5),
+    build_rot32_pair(6),
+    build_rot32_pair(7),
+    build_rot32_pair(8),
+    build_rot32_pair(9),
+    build_rot32_pair(10),
+    build_rot32_pair(11),
+    build_rot32_pair(12),
+    build_rot32_pair(13),
+    build_rot32_pair(14),
+    build_rot32_pair(15),
+];
+
+/// Branchless full-multiplicity short Shannon entropy for `2..=16B`:
+/// uses `sum_j log2(count(x_j)) == sum_s c_s log2(c_s)` with zero `VPCONFLICTD` and zero `KMOVQ`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,popcnt")]
+unsafe fn short_shannon_full_mult_16(data: &[u8], caseless: bool) -> f32 {
     use core::arch::x86_64::*;
     let len = data.len();
     debug_assert!((2..=16).contains(&len));
@@ -697,20 +923,132 @@ unsafe fn short_shannon_icelake_16(data: &[u8], caseless: bool) -> f32 {
         let m = _mm_cmpgt_epi8_mask(v128, gt_a_sub1) & _mm_cmpgt_epi8_mask(lt_z_add1, v128);
         v128 = _mm_mask_blend_epi8(m, v128, _mm_or_si128(v128, bit32));
     }
-    let v32 = _mm512_cvtepu8_epi32(v128);
-    let conf = _mm512_maskz_conflict_epi32(mask16, v32);
-    if _mm512_test_epi32_mask(conf, conf) == 0 {
-        return LOG2_SMALL[len];
+    if _mm_mask_cmpneq_epi8_mask(mask16, v128, _mm_broadcastb_epi8(v128)) == 0 {
+        return 0.0;
     }
-    let m_prev = _mm512_popcnt_epi32(conf);
-    let delta_vec = unsafe { _mm512_loadu_ps(DELTA_C_LOG2_C_64.as_ptr()) };
-    let terms = _mm512_permutexvar_ps(m_prev, delta_vec);
+
+    let vv = _mm512_broadcast_i32x4(v128);
+    let ones = _mm512_set1_epi8(1);
+    let zero = _mm512_setzero_si512();
+    let mut c0 = zero;
+    let mut c1 = zero;
+    let mut c2 = zero;
+    let mut c3 = zero;
+
+    macro_rules! step_q {
+        ($k:expr, $acc:ident) => {{
+            let idx = unsafe { _mm512_loadu_si512(ROT16_QUAD_IDX[$k].as_ptr().cast::<__m512i>()) };
+            let rot = _mm512_permutexvar_epi8(idx, vv);
+            let r0 = ($k * 4) as u32;
+            let m0 = (mask16 & mask16.rotate_right(r0)) as u64;
+            let m1 = (mask16 & mask16.rotate_right(r0 + 1)) as u64;
+            let m2 = (mask16 & mask16.rotate_right(r0 + 2)) as u64;
+            let m3 = (mask16 & mask16.rotate_right(r0 + 3)) as u64;
+            let valid = m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+            let eq = _mm512_mask_cmpeq_epi8_mask(valid, vv, rot);
+            $acc = _mm512_mask_add_epi8($acc, eq, $acc, ones);
+        }};
+    }
+    step_q!(0, c0);
+    step_q!(1, c1);
+    step_q!(2, c2);
+    step_q!(3, c3);
+
+    let sum512 = _mm512_add_epi8(_mm512_add_epi8(c0, c1), _mm512_add_epi8(c2, c3));
+    let s256 = _mm256_add_epi8(
+        _mm512_castsi512_si256(sum512),
+        _mm512_extracti64x4_epi64::<1>(sum512),
+    );
+    let s128 = _mm_add_epi8(
+        _mm256_castsi256_si128(s256),
+        _mm256_extracti128_si256::<1>(s256),
+    );
+    let c32 = _mm512_cvtepu8_epi32(s128);
+    let log2_0_15 = unsafe { _mm512_loadu_ps(LOG2_SMALL.as_ptr()) };
+    let terms = _mm512_permutexvar_ps(c32, log2_0_15);
     let sum_cl2 = _mm512_reduce_add_ps(terms);
     (LOG2_SMALL[len] - sum_cl2 / (len as f32)).clamp(0.0, 8.0)
 }
 
+/// Branchless full-multiplicity short Shannon entropy for `17..=32B` (covers 24B tokens):
+/// zero `KMOVQ`, zero `VPCONFLICTD`, zero duplicate-character peeling degradation.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,popcnt")]
+unsafe fn short_shannon_full_mult_32(data: &[u8], caseless: bool) -> f32 {
+    use core::arch::x86_64::*;
+    let len = data.len();
+    debug_assert!((17..=32).contains(&len));
+    let mask32 = if len == 32 {
+        u32::MAX
+    } else {
+        (1u32 << len) - 1
+    };
+    let mut v256 = unsafe { _mm256_maskz_loadu_epi8(mask32, data.as_ptr().cast()) };
+    if caseless {
+        let gt_a_sub1 = _mm256_set1_epi8((b'A' - 1) as i8);
+        let lt_z_add1 = _mm256_set1_epi8((b'Z' + 1) as i8);
+        let bit32 = _mm256_set1_epi8(0x20);
+        let m = _mm256_cmpgt_epi8_mask(v256, gt_a_sub1) & _mm256_cmpgt_epi8_mask(lt_z_add1, v256);
+        v256 = _mm256_mask_blend_epi8(m, v256, _mm256_or_si256(v256, bit32));
+    }
+    let first128 = _mm256_castsi256_si128(v256);
+    if _mm256_mask_cmpneq_epi8_mask(mask32, v256, _mm256_broadcastb_epi8(first128)) == 0 {
+        return 0.0;
+    }
+
+    let vv = _mm512_broadcast_i64x4(v256);
+    let ones = _mm512_set1_epi8(1);
+    let zero = _mm512_setzero_si512();
+    let mut c0 = zero;
+    let mut c1 = zero;
+    let mut c2 = zero;
+    let mut c3 = zero;
+
+    macro_rules! step_p {
+        ($k:expr, $acc:ident) => {{
+            let idx = unsafe { _mm512_loadu_si512(ROT32_PAIR_IDX[$k].as_ptr().cast::<__m512i>()) };
+            let rot = _mm512_permutexvar_epi8(idx, vv);
+            let m_lo = (mask32 & mask32.rotate_right($k)) as u64;
+            let m_hi = (mask32 & mask32.rotate_right($k + 16)) as u64;
+            let valid = m_lo | (m_hi << 32);
+            let eq = _mm512_mask_cmpeq_epi8_mask(valid, vv, rot);
+            $acc = _mm512_mask_add_epi8($acc, eq, $acc, ones);
+        }};
+    }
+    step_p!(0, c0);
+    step_p!(1, c1);
+    step_p!(2, c2);
+    step_p!(3, c3);
+    step_p!(4, c0);
+    step_p!(5, c1);
+    step_p!(6, c2);
+    step_p!(7, c3);
+    step_p!(8, c0);
+    step_p!(9, c1);
+    step_p!(10, c2);
+    step_p!(11, c3);
+    step_p!(12, c0);
+    step_p!(13, c1);
+    step_p!(14, c2);
+    step_p!(15, c3);
+
+    let sum512 = _mm512_add_epi8(_mm512_add_epi8(c0, c1), _mm512_add_epi8(c2, c3));
+    let cnts256 = _mm256_add_epi8(
+        _mm512_castsi512_si256(sum512),
+        _mm512_extracti64x4_epi64::<1>(sum512),
+    );
+    let c_lo = _mm512_cvtepu8_epi32(_mm256_castsi256_si128(cnts256));
+    let c_hi = _mm512_cvtepu8_epi32(_mm256_extracti128_si256::<1>(cnts256));
+    let log2_0_15 = unsafe { _mm512_loadu_ps(LOG2_SMALL.as_ptr()) };
+    let log2_16_31 = unsafe { _mm512_loadu_ps(LOG2_SMALL.as_ptr().add(16)) };
+    let t_lo = _mm512_permutex2var_ps(log2_0_15, c_lo, log2_16_31);
+    let t_hi = _mm512_permutex2var_ps(log2_0_15, c_hi, log2_16_31);
+    let sum_cl2 = _mm512_reduce_add_ps(_mm512_add_ps(t_lo, t_hi));
+    (LOG2_SMALL[len] - sum_cl2 / (len as f32)).clamp(0.0, 8.0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,popcnt")]
 unsafe fn short_shannon_avx512_bw(data: &[u8], caseless: bool) -> f32 {
     use crate::entropy::simd_hist16::fold_ascii_avx512;
     use core::arch::x86_64::*;
@@ -736,15 +1074,16 @@ unsafe fn short_shannon_avx512_bw(data: &[u8], caseless: bool) -> f32 {
         return 0.0;
     }
     let mut buf = [0u8; 64];
-    if caseless {
+    let src: &[u8] = if caseless {
         unsafe { _mm512_storeu_si512(buf.as_mut_ptr().cast::<__m512i>(), v) };
+        &buf[..len]
     } else {
-        buf[..len].copy_from_slice(data);
-    }
+        data
+    };
     let mut sum_cl2 = 0.0f32;
     while rem != 0 {
         let idx = rem.trailing_zeros() as usize;
-        let b = buf[idx];
+        let b = src[idx];
         let hits = _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8(b as i8)) & rem;
         let c = hits.count_ones();
         if c > 1 {
@@ -756,7 +1095,7 @@ unsafe fn short_shannon_avx512_bw(data: &[u8], caseless: bool) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt")]
 unsafe fn short_shannon_avx2(data: &[u8], caseless: bool) -> f32 {
     use crate::entropy::simd_hist16::fold_ascii_avx2;
     use core::arch::x86_64::*;
@@ -824,6 +1163,9 @@ unsafe fn short_shannon_avx2(data: &[u8], caseless: bool) -> f32 {
         let m1 = ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, vb)) as u32) as u64) << 32;
         let hits = (m0 | m1) & rem;
         let c = hits.count_ones();
+        if c as usize == len {
+            return 0.0;
+        }
         if c > 1 {
             sum_cl2 += c_log2_c(c);
         }
@@ -833,7 +1175,7 @@ unsafe fn short_shannon_avx2(data: &[u8], caseless: bool) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.2")]
+#[target_feature(enable = "sse4.2,popcnt")]
 unsafe fn short_shannon_sse42(buf: &[u8; 64], len: usize) -> f32 {
     use core::arch::x86_64::*;
     let p = buf.as_ptr();
@@ -862,6 +1204,9 @@ unsafe fn short_shannon_sse42(buf: &[u8; 64], len: usize) -> f32 {
         }
         let hits = eq & rem;
         let c = hits.count_ones();
+        if c as usize == len {
+            return 0.0;
+        }
         if c > 1 {
             sum_cl2 += c_log2_c(c);
         }
@@ -876,6 +1221,7 @@ fn short_profile_with_level(
     caseless: bool,
     level: SimdLevel,
 ) -> (f32, f32, u64, u32, u16, u8, [u32; 16], [u32; 16]) {
+    let level = effective_simd_level(level);
     let len = data.len();
     debug_assert!((1..=64).contains(&len));
     let mut buf = [0u8; 64];
@@ -961,13 +1307,21 @@ fn short_profile_scalar(
     }
 
     let nf = len as f32;
-    let h0 = (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0);
-    let h_psi = (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0);
+    let h0 = if unique <= 1 {
+        0.0
+    } else {
+        (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0)
+    };
+    let h_psi = if unique <= 1 {
+        0.0
+    } else {
+        (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0)
+    };
     (h0, h_psi, sum_c2, max_c, unique, class_mask, hi_nib, lo_nib)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.2")]
+#[target_feature(enable = "sse4.2,popcnt")]
 unsafe fn short_profile_sse42(
     buf: &[u8; 64],
     len: usize,
@@ -1027,13 +1381,21 @@ unsafe fn short_profile_sse42(
     }
 
     let nf = len as f32;
-    let h0 = (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0);
-    let h_psi = (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0);
+    let h0 = if unique <= 1 {
+        0.0
+    } else {
+        (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0)
+    };
+    let h_psi = if unique <= 1 {
+        0.0
+    } else {
+        (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0)
+    };
     (h0, h_psi, sum_c2, max_c, unique, class_mask, hi_nib, lo_nib)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt")]
 unsafe fn short_profile_avx2(
     buf: &[u8; 64],
     len: usize,
@@ -1086,13 +1448,21 @@ unsafe fn short_profile_avx2(
     }
 
     let nf = len as f32;
-    let h0 = (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0);
-    let h_psi = (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0);
+    let h0 = if unique <= 1 {
+        0.0
+    } else {
+        (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0)
+    };
+    let h_psi = if unique <= 1 {
+        0.0
+    } else {
+        (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0)
+    };
     (h0, h_psi, sum_c2, max_c, unique, class_mask, hi_nib, lo_nib)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
+#[target_feature(enable = "avx512f,avx512bw,popcnt")]
 unsafe fn short_profile_avx512(
     buf: &[u8; 64],
     len: usize,
@@ -1136,8 +1506,16 @@ unsafe fn short_profile_avx512(
     }
 
     let nf = len as f32;
-    let h0 = (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0);
-    let h_psi = (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0);
+    let h0 = if unique <= 1 {
+        0.0
+    } else {
+        (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0)
+    };
+    let h_psi = if unique <= 1 {
+        0.0
+    } else {
+        (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0)
+    };
     (h0, h_psi, sum_c2, max_c, unique, class_mask, hi_nib, lo_nib)
 }
 
@@ -1211,8 +1589,16 @@ unsafe fn short_profile_neon(
     }
 
     let nf = len as f32;
-    let h0 = (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0);
-    let h_psi = (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0);
+    let h0 = if unique <= 1 {
+        0.0
+    } else {
+        (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0)
+    };
+    let h_psi = if unique <= 1 {
+        0.0
+    } else {
+        (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0)
+    };
     (h0, h_psi, sum_c2, max_c, unique, class_mask, hi_nib, lo_nib)
 }
 
@@ -1227,70 +1613,95 @@ pub(crate) fn build_histogram_with_level(
     level: SimdLevel,
 ) -> [u32; 256] {
     #[cfg(target_arch = "x86_64")]
-    {
-        if data.len() >= 512 && level >= SimdLevel::Avx2 {
-            // Fast-path homogeneous prefix before zero-initializing the 8 KB bank array.
-            let prefix_end = crate::flood::detect_flood_end(data, 0, caseless, level);
-            if prefix_end == data.len() {
-                let first = if caseless {
-                    fold_ascii_byte(data[0])
-                } else {
-                    data[0]
-                };
-                let mut hist = [0u32; 256];
-                hist[first as usize] = data.len() as u32;
-                return hist;
-            }
-            let mut banks = [[0u32; 256]; 8];
-            if prefix_end > 0 {
-                let first = if caseless {
-                    fold_ascii_byte(data[0])
-                } else {
-                    data[0]
-                };
-                banks[0][first as usize] = prefix_end as u32;
-            }
-            let rest = &data[prefix_end..];
-            if level >= SimdLevel::Avx512Bw {
-                unsafe { accum_banks8_avx512(&mut banks, rest, caseless) };
-                return unsafe { merge_banks8_avx512(&banks) };
-            }
-            unsafe { accum_banks8_avx2(&mut banks, rest, caseless) };
-            return unsafe { merge_banks8_avx2(&banks) };
-        }
+    let eff = effective_simd_level(level);
+    #[cfg(not(target_arch = "x86_64"))]
+    let eff = level;
+
+    if data.len() >= 512 {
+        let prefix_end = crate::flood::detect_flood_end(data, 0, caseless, eff);
+        return build_histogram_with_prefix(data, caseless, eff, prefix_end);
     }
     let mut banks = [[0u32; 256]; 4];
-    accumulate_slice_into_banks(&mut banks, data, caseless, level);
-    merge_banks_with_level(&banks, level)
-}
-
-#[inline(always)]
-fn accum_u64_8bank(banks: &mut [[u32; 256]; 8], w: u64) {
-    banks[0][(w & 0xFF) as usize] += 1;
-    banks[1][((w >> 8) & 0xFF) as usize] += 1;
-    banks[2][((w >> 16) & 0xFF) as usize] += 1;
-    banks[3][((w >> 24) & 0xFF) as usize] += 1;
-    banks[4][((w >> 32) & 0xFF) as usize] += 1;
-    banks[5][((w >> 40) & 0xFF) as usize] += 1;
-    banks[6][((w >> 48) & 0xFF) as usize] += 1;
-    banks[7][((w >> 56) & 0xFF) as usize] += 1;
+    accumulate_slice_into_banks(&mut banks, data, caseless, eff);
+    merge_banks_with_level(&banks, eff)
 }
 
 #[inline]
-fn accum_banks8_tail(banks: &mut [[u32; 256]; 8], data: &[u8], caseless: bool) {
+fn build_histogram_with_prefix(
+    data: &[u8],
+    caseless: bool,
+    eff: SimdLevel,
+    prefix_end: usize,
+) -> [u32; 256] {
+    let first = if caseless {
+        fold_ascii_byte(data[0])
+    } else {
+        data[0]
+    };
+    if prefix_end == data.len() {
+        let mut hist = [0u32; 256];
+        hist[first as usize] = data.len() as u32;
+        return hist;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if eff >= SimdLevel::Avx2 && data.len() >= 512 {
+            // Snap prefix down to 64B boundary so the remaining slice stays cache-line aligned.
+            let aligned_prefix = prefix_end & !63;
+            let rest = &data[aligned_prefix..];
+            let mut banks = [[0u32; 272]; 4];
+            if aligned_prefix > 0 {
+                banks[0][first as usize] = aligned_prefix as u32;
+            }
+            if rest.len() >= 2048 {
+                if eff >= SimdLevel::Avx512Bw {
+                    unsafe { accum_banks4_padded_4cursor_avx512(&mut banks, rest, caseless) };
+                    return unsafe { merge_banks4_padded_avx512(&banks) };
+                }
+                unsafe { accum_banks4_padded_4cursor_avx2(&mut banks, rest, caseless) };
+                return unsafe { merge_banks4_padded_avx2(&banks) };
+            }
+            accum_banks4_padded_single(&mut banks, rest, caseless);
+            if eff >= SimdLevel::Avx512Bw {
+                return unsafe { merge_banks4_padded_avx512(&banks) };
+            }
+            return unsafe { merge_banks4_padded_avx2(&banks) };
+        }
+    }
+    let mut banks = [[0u32; 256]; 4];
+    if prefix_end > 0 {
+        banks[0][first as usize] = prefix_end as u32;
+    }
+    accumulate_slice_into_banks(&mut banks, &data[prefix_end..], caseless, eff);
+    merge_banks_with_level(&banks, eff)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn accum_u64_single_bank(bank: &mut [u32; 272], w: u64) {
+    bank[(w & 0xFF) as usize] += 1;
+    bank[((w >> 8) & 0xFF) as usize] += 1;
+    bank[((w >> 16) & 0xFF) as usize] += 1;
+    bank[((w >> 24) & 0xFF) as usize] += 1;
+    bank[((w >> 32) & 0xFF) as usize] += 1;
+    bank[((w >> 40) & 0xFF) as usize] += 1;
+    bank[((w >> 48) & 0xFF) as usize] += 1;
+    bank[((w >> 56) & 0xFF) as usize] += 1;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn accum_banks4_padded_single(banks: &mut [[u32; 272]; 4], data: &[u8], caseless: bool) {
     let mut i = 0usize;
     let len = data.len();
     if caseless {
-        while i + 8 <= len {
+        while i + 4 <= len {
             banks[0][fold_ascii_byte(data[i]) as usize] += 1;
             banks[1][fold_ascii_byte(data[i + 1]) as usize] += 1;
             banks[2][fold_ascii_byte(data[i + 2]) as usize] += 1;
             banks[3][fold_ascii_byte(data[i + 3]) as usize] += 1;
-            banks[4][fold_ascii_byte(data[i + 4]) as usize] += 1;
-            banks[5][fold_ascii_byte(data[i + 5]) as usize] += 1;
-            banks[6][fold_ascii_byte(data[i + 6]) as usize] += 1;
-            banks[7][fold_ascii_byte(data[i + 7]) as usize] += 1;
-            i += 8;
+            i += 4;
         }
         for &b in &data[i..] {
             banks[0][fold_ascii_byte(b) as usize] += 1;
@@ -1298,7 +1709,14 @@ fn accum_banks8_tail(banks: &mut [[u32; 256]; 8], data: &[u8], caseless: bool) {
     } else {
         while i + 8 <= len {
             let w = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
-            accum_u64_8bank(banks, w);
+            banks[0][(w & 0xFF) as usize] += 1;
+            banks[1][((w >> 8) & 0xFF) as usize] += 1;
+            banks[2][((w >> 16) & 0xFF) as usize] += 1;
+            banks[3][((w >> 24) & 0xFF) as usize] += 1;
+            banks[0][((w >> 32) & 0xFF) as usize] += 1;
+            banks[1][((w >> 40) & 0xFF) as usize] += 1;
+            banks[2][((w >> 48) & 0xFF) as usize] += 1;
+            banks[3][((w >> 56) & 0xFF) as usize] += 1;
             i += 8;
         }
         for &b in &data[i..] {
@@ -1307,167 +1725,310 @@ fn accum_banks8_tail(banks: &mut [[u32; 256]; 8], data: &[u8], caseless: bool) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn accum_banks8_avx2(banks: &mut [[u32; 256]; 8], data: &[u8], caseless: bool) {
-    use crate::entropy::simd_hist16::fold_ascii_avx2;
-    use core::arch::x86_64::*;
-    let gt_a_sub1 = _mm256_set1_epi8((b'A' - 1) as i8);
-    let lt_z_add1 = _mm256_set1_epi8((b'Z' + 1) as i8);
-    let bit32 = _mm256_set1_epi8(0x20);
-    let ptr = data.as_ptr();
-    let len = data.len();
-    let mut i = 0usize;
-
-    while i + 64 <= len {
-        let mut v0 = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
-        let mut v1 = unsafe { _mm256_loadu_si256(ptr.add(i + 32).cast::<__m256i>()) };
-        if caseless {
-            v0 = unsafe { fold_ascii_avx2(v0, gt_a_sub1, lt_z_add1, bit32) };
-            v1 = unsafe { fold_ascii_avx2(v1, gt_a_sub1, lt_z_add1, bit32) };
-            let first = fold_ascii_byte(unsafe { *ptr.add(i) });
-            let b0 = _mm256_set1_epi8(first as i8);
-            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, b0))
-                & _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, b0)))
-                == -1i32
-            {
-                banks[0][first as usize] += 64;
-            } else {
-                // Direct register extract avoids vector-store -> scalar-load STLF stall.
-                accum_u64_8bank(banks, _mm256_extract_epi64(v0, 0) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(v0, 1) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(v0, 2) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(v0, 3) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(v1, 0) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(v1, 1) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(v1, 2) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(v1, 3) as u64);
-            }
-        } else {
-            let first = unsafe { *ptr.add(i) };
-            let b0 = _mm256_set1_epi8(first as i8);
-            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, b0))
-                & _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, b0)))
-                == -1i32
-            {
-                banks[0][first as usize] += 64;
-            } else {
-                let mut o = 0usize;
-                while o < 64 {
-                    let w = u64::from_le_bytes(data[i + o..i + o + 8].try_into().unwrap());
-                    accum_u64_8bank(banks, w);
-                    o += 8;
-                }
-            }
-        }
-        i += 64;
-    }
-    accum_banks8_tail(banks, &data[i..], caseless);
-}
-
+/// Four-cursor `u64` unpack into `272`-stride padded banks (`4.25 KiB`, breaks 4 KiB bank
+/// aliasing and exposes independent RMW chains across both store ports while keeping
+/// `0.125` input loads per byte).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn accum_banks8_avx512(banks: &mut [[u32; 256]; 8], data: &[u8], caseless: bool) {
+unsafe fn accum_banks4_padded_4cursor_avx512(
+    banks: &mut [[u32; 272]; 4],
+    data: &[u8],
+    caseless: bool,
+) {
     use crate::entropy::simd_hist16::fold_ascii_avx512;
     use core::arch::x86_64::*;
-    let gt_a_sub1 = _mm512_set1_epi8((b'A' - 1) as i8);
-    let lt_z_add1 = _mm512_set1_epi8((b'Z' + 1) as i8);
-    let bit32 = _mm512_set1_epi8(0x20);
-    let ptr = data.as_ptr();
-    let len = data.len();
-    let mut i = 0usize;
 
-    while i + 64 <= len {
-        let mut v = unsafe { _mm512_loadu_si512(ptr.add(i).cast::<__m512i>()) };
-        if caseless {
-            v = unsafe { fold_ascii_avx512(v, gt_a_sub1, lt_z_add1, bit32) };
-            let first = fold_ascii_byte(unsafe { *ptr.add(i) });
-            let b0 = _mm512_set1_epi8(first as i8);
-            if _mm512_cmpneq_epi8_mask(v, b0) == 0 {
-                banks[0][first as usize] += 64;
-            } else {
-                let lo = _mm512_castsi512_si256(v);
-                let hi = _mm512_extracti64x4_epi64(v, 1);
-                accum_u64_8bank(banks, _mm256_extract_epi64(lo, 0) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(lo, 1) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(lo, 2) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(lo, 3) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(hi, 0) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(hi, 1) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(hi, 2) as u64);
-                accum_u64_8bank(banks, _mm256_extract_epi64(hi, 3) as u64);
-            }
-        } else {
-            let first = unsafe { *ptr.add(i) };
-            let b0 = _mm512_set1_epi8(first as i8);
-            if _mm512_cmpneq_epi8_mask(v, b0) == 0 {
-                banks[0][first as usize] += 64;
-            } else {
-                let mut o = 0usize;
-                while o < 64 {
-                    let w = u64::from_le_bytes(data[i + o..i + o + 8].try_into().unwrap());
-                    accum_u64_8bank(banks, w);
-                    o += 8;
-                }
-            }
+    let q_words = (data.len() / 4) & !7; // 8-byte aligned quarter length
+    let q_len = q_words;
+    let s0 = &data[..q_len];
+    let s1 = &data[q_len..2 * q_len];
+    let s2 = &data[2 * q_len..3 * q_len];
+    let s3 = &data[3 * q_len..4 * q_len];
+    let rem = &data[4 * q_len..];
+
+    let (b0, rest1) = banks.split_at_mut(1);
+    let (b1, rest2) = rest1.split_at_mut(1);
+    let (b2, b3) = rest2.split_at_mut(1);
+    let bank0 = &mut b0[0];
+    let bank1 = &mut b1[0];
+    let bank2 = &mut b2[0];
+    let bank3 = &mut b3[0];
+
+    let mut i = 0usize;
+    if !caseless {
+        while i + 8 <= q_len {
+            let w0 = u64::from_le_bytes(s0[i..i + 8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(s1[i..i + 8].try_into().unwrap());
+            let w2 = u64::from_le_bytes(s2[i..i + 8].try_into().unwrap());
+            let w3 = u64::from_le_bytes(s3[i..i + 8].try_into().unwrap());
+            accum_u64_single_bank(bank0, w0);
+            accum_u64_single_bank(bank1, w1);
+            accum_u64_single_bank(bank2, w2);
+            accum_u64_single_bank(bank3, w3);
+            i += 8;
         }
-        i += 64;
+    } else {
+        let gt_a_sub1 = _mm512_set1_epi8((b'A' - 1) as i8);
+        let lt_z_add1 = _mm512_set1_epi8((b'Z' + 1) as i8);
+        let bit32 = _mm512_set1_epi8(0x20);
+        let p0 = s0.as_ptr();
+        let p1 = s1.as_ptr();
+        let p2 = s2.as_ptr();
+        let p3 = s3.as_ptr();
+        while i + 64 <= q_len {
+            let v0 = unsafe {
+                fold_ascii_avx512(
+                    _mm512_loadu_si512(p0.add(i).cast::<__m512i>()),
+                    gt_a_sub1,
+                    lt_z_add1,
+                    bit32,
+                )
+            };
+            let v1 = unsafe {
+                fold_ascii_avx512(
+                    _mm512_loadu_si512(p1.add(i).cast::<__m512i>()),
+                    gt_a_sub1,
+                    lt_z_add1,
+                    bit32,
+                )
+            };
+            let v2 = unsafe {
+                fold_ascii_avx512(
+                    _mm512_loadu_si512(p2.add(i).cast::<__m512i>()),
+                    gt_a_sub1,
+                    lt_z_add1,
+                    bit32,
+                )
+            };
+            let v3 = unsafe {
+                fold_ascii_avx512(
+                    _mm512_loadu_si512(p3.add(i).cast::<__m512i>()),
+                    gt_a_sub1,
+                    lt_z_add1,
+                    bit32,
+                )
+            };
+            let (l0, h0) = (
+                _mm512_castsi512_si256(v0),
+                _mm512_extracti64x4_epi64::<1>(v0),
+            );
+            let (l1, h1) = (
+                _mm512_castsi512_si256(v1),
+                _mm512_extracti64x4_epi64::<1>(v1),
+            );
+            let (l2, h2) = (
+                _mm512_castsi512_si256(v2),
+                _mm512_extracti64x4_epi64::<1>(v2),
+            );
+            let (l3, h3) = (
+                _mm512_castsi512_si256(v3),
+                _mm512_extracti64x4_epi64::<1>(v3),
+            );
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<0>(l0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<0>(l1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<0>(l2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<0>(l3) as u64);
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<1>(l0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<1>(l1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<1>(l2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<1>(l3) as u64);
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<2>(l0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<2>(l1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<2>(l2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<2>(l3) as u64);
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<3>(l0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<3>(l1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<3>(l2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<3>(l3) as u64);
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<0>(h0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<0>(h1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<0>(h2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<0>(h3) as u64);
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<1>(h0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<1>(h1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<1>(h2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<1>(h3) as u64);
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<2>(h0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<2>(h1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<2>(h2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<2>(h3) as u64);
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<3>(h0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<3>(h1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<3>(h2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<3>(h3) as u64);
+            i += 64;
+        }
+        for &b in &s0[i..] {
+            bank0[fold_ascii_byte(b) as usize] += 1;
+        }
+        for &b in &s1[i..] {
+            bank1[fold_ascii_byte(b) as usize] += 1;
+        }
+        for &b in &s2[i..] {
+            bank2[fold_ascii_byte(b) as usize] += 1;
+        }
+        for &b in &s3[i..] {
+            bank3[fold_ascii_byte(b) as usize] += 1;
+        }
     }
-    accum_banks8_tail(banks, &data[i..], caseless);
+    for &raw in rem {
+        let b = if caseless { fold_ascii_byte(raw) } else { raw };
+        bank0[b as usize] += 1;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn merge_banks8_avx2(banks: &[[u32; 256]; 8]) -> [u32; 256] {
+unsafe fn accum_banks4_padded_4cursor_avx2(
+    banks: &mut [[u32; 272]; 4],
+    data: &[u8],
+    caseless: bool,
+) {
+    use crate::entropy::simd_hist16::fold_ascii_avx2;
+    use core::arch::x86_64::*;
+
+    let q_len = (data.len() / 4) & !7;
+    let s0 = &data[..q_len];
+    let s1 = &data[q_len..2 * q_len];
+    let s2 = &data[2 * q_len..3 * q_len];
+    let s3 = &data[3 * q_len..4 * q_len];
+    let rem = &data[4 * q_len..];
+
+    let (b0, rest1) = banks.split_at_mut(1);
+    let (b1, rest2) = rest1.split_at_mut(1);
+    let (b2, b3) = rest2.split_at_mut(1);
+    let bank0 = &mut b0[0];
+    let bank1 = &mut b1[0];
+    let bank2 = &mut b2[0];
+    let bank3 = &mut b3[0];
+
+    let mut i = 0usize;
+    if !caseless {
+        while i + 8 <= q_len {
+            let w0 = u64::from_le_bytes(s0[i..i + 8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(s1[i..i + 8].try_into().unwrap());
+            let w2 = u64::from_le_bytes(s2[i..i + 8].try_into().unwrap());
+            let w3 = u64::from_le_bytes(s3[i..i + 8].try_into().unwrap());
+            accum_u64_single_bank(bank0, w0);
+            accum_u64_single_bank(bank1, w1);
+            accum_u64_single_bank(bank2, w2);
+            accum_u64_single_bank(bank3, w3);
+            i += 8;
+        }
+    } else {
+        let gt_a_sub1 = _mm256_set1_epi8((b'A' - 1) as i8);
+        let lt_z_add1 = _mm256_set1_epi8((b'Z' + 1) as i8);
+        let bit32 = _mm256_set1_epi8(0x20);
+        let p0 = s0.as_ptr();
+        let p1 = s1.as_ptr();
+        let p2 = s2.as_ptr();
+        let p3 = s3.as_ptr();
+        while i + 32 <= q_len {
+            let v0 = unsafe {
+                fold_ascii_avx2(
+                    _mm256_loadu_si256(p0.add(i).cast::<__m256i>()),
+                    gt_a_sub1,
+                    lt_z_add1,
+                    bit32,
+                )
+            };
+            let v1 = unsafe {
+                fold_ascii_avx2(
+                    _mm256_loadu_si256(p1.add(i).cast::<__m256i>()),
+                    gt_a_sub1,
+                    lt_z_add1,
+                    bit32,
+                )
+            };
+            let v2 = unsafe {
+                fold_ascii_avx2(
+                    _mm256_loadu_si256(p2.add(i).cast::<__m256i>()),
+                    gt_a_sub1,
+                    lt_z_add1,
+                    bit32,
+                )
+            };
+            let v3 = unsafe {
+                fold_ascii_avx2(
+                    _mm256_loadu_si256(p3.add(i).cast::<__m256i>()),
+                    gt_a_sub1,
+                    lt_z_add1,
+                    bit32,
+                )
+            };
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<0>(v0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<0>(v1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<0>(v2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<0>(v3) as u64);
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<1>(v0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<1>(v1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<1>(v2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<1>(v3) as u64);
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<2>(v0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<2>(v1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<2>(v2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<2>(v3) as u64);
+            accum_u64_single_bank(bank0, _mm256_extract_epi64::<3>(v0) as u64);
+            accum_u64_single_bank(bank1, _mm256_extract_epi64::<3>(v1) as u64);
+            accum_u64_single_bank(bank2, _mm256_extract_epi64::<3>(v2) as u64);
+            accum_u64_single_bank(bank3, _mm256_extract_epi64::<3>(v3) as u64);
+            i += 32;
+        }
+        for &b in &s0[i..] {
+            bank0[fold_ascii_byte(b) as usize] += 1;
+        }
+        for &b in &s1[i..] {
+            bank1[fold_ascii_byte(b) as usize] += 1;
+        }
+        for &b in &s2[i..] {
+            bank2[fold_ascii_byte(b) as usize] += 1;
+        }
+        for &b in &s3[i..] {
+            bank3[fold_ascii_byte(b) as usize] += 1;
+        }
+    }
+    for &raw in rem {
+        let b = if caseless { fold_ascii_byte(raw) } else { raw };
+        bank0[b as usize] += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn merge_banks4_padded_avx512(banks: &[[u32; 272]; 4]) -> [u32; 256] {
     use core::arch::x86_64::*;
     let mut out = [0u32; 256];
     let mut i = 0usize;
     while i < 256 {
         unsafe {
-            let b0 = _mm256_loadu_si256(banks[0].as_ptr().add(i).cast::<__m256i>());
-            let b1 = _mm256_loadu_si256(banks[1].as_ptr().add(i).cast::<__m256i>());
-            let b2 = _mm256_loadu_si256(banks[2].as_ptr().add(i).cast::<__m256i>());
-            let b3 = _mm256_loadu_si256(banks[3].as_ptr().add(i).cast::<__m256i>());
-            let b4 = _mm256_loadu_si256(banks[4].as_ptr().add(i).cast::<__m256i>());
-            let b5 = _mm256_loadu_si256(banks[5].as_ptr().add(i).cast::<__m256i>());
-            let b6 = _mm256_loadu_si256(banks[6].as_ptr().add(i).cast::<__m256i>());
-            let b7 = _mm256_loadu_si256(banks[7].as_ptr().add(i).cast::<__m256i>());
-            let s0 = _mm256_add_epi32(_mm256_add_epi32(b0, b1), _mm256_add_epi32(b2, b3));
-            let s1 = _mm256_add_epi32(_mm256_add_epi32(b4, b5), _mm256_add_epi32(b6, b7));
-            _mm256_storeu_si256(
-                out.as_mut_ptr().add(i).cast::<__m256i>(),
-                _mm256_add_epi32(s0, s1),
-            );
+            let a = _mm512_loadu_si512(banks[0].as_ptr().add(i).cast::<__m512i>());
+            let b = _mm512_loadu_si512(banks[1].as_ptr().add(i).cast::<__m512i>());
+            let c = _mm512_loadu_si512(banks[2].as_ptr().add(i).cast::<__m512i>());
+            let d = _mm512_loadu_si512(banks[3].as_ptr().add(i).cast::<__m512i>());
+            let s = _mm512_add_epi32(_mm512_add_epi32(a, b), _mm512_add_epi32(c, d));
+            _mm512_storeu_si512(out.as_mut_ptr().add(i).cast::<__m512i>(), s);
         }
-        i += 8;
+        i += 16;
     }
     out
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn merge_banks8_avx512(banks: &[[u32; 256]; 8]) -> [u32; 256] {
+#[target_feature(enable = "avx2")]
+unsafe fn merge_banks4_padded_avx2(banks: &[[u32; 272]; 4]) -> [u32; 256] {
     use core::arch::x86_64::*;
     let mut out = [0u32; 256];
     let mut i = 0usize;
     while i < 256 {
         unsafe {
-            let b0 = _mm512_loadu_si512(banks[0].as_ptr().add(i).cast::<__m512i>());
-            let b1 = _mm512_loadu_si512(banks[1].as_ptr().add(i).cast::<__m512i>());
-            let b2 = _mm512_loadu_si512(banks[2].as_ptr().add(i).cast::<__m512i>());
-            let b3 = _mm512_loadu_si512(banks[3].as_ptr().add(i).cast::<__m512i>());
-            let b4 = _mm512_loadu_si512(banks[4].as_ptr().add(i).cast::<__m512i>());
-            let b5 = _mm512_loadu_si512(banks[5].as_ptr().add(i).cast::<__m512i>());
-            let b6 = _mm512_loadu_si512(banks[6].as_ptr().add(i).cast::<__m512i>());
-            let b7 = _mm512_loadu_si512(banks[7].as_ptr().add(i).cast::<__m512i>());
-            let s0 = _mm512_add_epi32(_mm512_add_epi32(b0, b1), _mm512_add_epi32(b2, b3));
-            let s1 = _mm512_add_epi32(_mm512_add_epi32(b4, b5), _mm512_add_epi32(b6, b7));
-            _mm512_storeu_si512(
-                out.as_mut_ptr().add(i).cast::<__m512i>(),
-                _mm512_add_epi32(s0, s1),
-            );
+            let a = _mm256_loadu_si256(banks[0].as_ptr().add(i).cast::<__m256i>());
+            let b = _mm256_loadu_si256(banks[1].as_ptr().add(i).cast::<__m256i>());
+            let c = _mm256_loadu_si256(banks[2].as_ptr().add(i).cast::<__m256i>());
+            let d = _mm256_loadu_si256(banks[3].as_ptr().add(i).cast::<__m256i>());
+            let s = _mm256_add_epi32(_mm256_add_epi32(a, b), _mm256_add_epi32(c, d));
+            _mm256_storeu_si256(out.as_mut_ptr().add(i).cast::<__m256i>(), s);
         }
-        i += 16;
+        i += 8;
     }
     out
 }
@@ -1479,6 +2040,7 @@ pub(crate) fn accumulate_slice_into_banks(
     caseless: bool,
     level: SimdLevel,
 ) {
+    let level = effective_simd_level(level);
     if data.is_empty() {
         return;
     }
@@ -1811,6 +2373,7 @@ unsafe fn accum_banks_neon(banks: &mut [[u32; 256]; 4], data: &[u8], caseless: b
 
 #[inline]
 pub(crate) fn merge_banks_with_level(banks: &[[u32; 256]; 4], level: SimdLevel) -> [u32; 256] {
+    let level = effective_simd_level(level);
     #[cfg(target_arch = "x86_64")]
     {
         if level >= SimdLevel::Avx512Bw {
@@ -1927,6 +2490,7 @@ unsafe fn merge_banks_neon(banks: &[[u32; 256]; 4]) -> [u32; 256] {
 
 #[inline]
 pub(crate) fn reduce_shannon_with_level(hist: &[u32; 256], len: usize, level: SimdLevel) -> f32 {
+    let level = effective_simd_level(level);
     if len <= 1 {
         return 0.0;
     }
@@ -1951,6 +2515,9 @@ pub(crate) fn reduce_shannon_with_level(hist: &[u32; 256], len: usize, level: Si
 fn reduce_shannon_scalar(hist: &[u32; 256], len: usize) -> f32 {
     let mut sum = 0.0f32;
     for &c in hist {
+        if c as usize == len {
+            return 0.0;
+        }
         if c > 1 {
             sum += c_log2_c(c);
         }
@@ -1969,6 +2536,7 @@ unsafe fn reduce_shannon_avx512(hist: &[u32; 256], len: usize) -> f32 {
     use crate::entropy::simd_hist16::fast_log2_ps_avx512;
     use core::arch::x86_64::*;
     let one_i = _mm512_set1_epi32(1);
+    let len_v = _mm512_set1_epi32(len as i32);
     let one_f = _mm512_set1_ps(1.0);
     let mut sum_v = _mm512_setzero_ps();
     let mut i = 0usize;
@@ -1976,6 +2544,9 @@ unsafe fn reduce_shannon_avx512(hist: &[u32; 256], len: usize) -> f32 {
         let v = unsafe { _mm512_loadu_si512(hist.as_ptr().add(i).cast::<__m512i>()) };
         let gt1 = _mm512_cmpgt_epi32_mask(v, one_i);
         if gt1 != 0 {
+            if _mm512_cmpeq_epi32_mask(v, len_v) != 0 {
+                return 0.0;
+            }
             let cf = _mm512_cvtepi32_ps(v);
             let safe_cf = _mm512_mask_blend_ps(gt1, one_f, cf);
             let lg = unsafe { fast_log2_ps_avx512(safe_cf) };
@@ -1993,6 +2564,7 @@ unsafe fn reduce_shannon_avx2(hist: &[u32; 256], len: usize) -> f32 {
     use crate::entropy::simd_hist16::fast_log2_ps_avx2;
     use core::arch::x86_64::*;
     let one_i = _mm256_set1_epi32(1);
+    let len_v = _mm256_set1_epi32(len as i32);
     let one_f = _mm256_set1_ps(1.0);
     let mut sum_v = _mm256_setzero_ps();
     let mut i = 0usize;
@@ -2000,6 +2572,10 @@ unsafe fn reduce_shannon_avx2(hist: &[u32; 256], len: usize) -> f32 {
         let v = unsafe { _mm256_loadu_si256(hist.as_ptr().add(i).cast::<__m256i>()) };
         let gt1 = _mm256_cmpgt_epi32(v, one_i);
         if _mm256_testz_si256(gt1, gt1) == 0 {
+            let eq_len = _mm256_cmpeq_epi32(v, len_v);
+            if _mm256_testz_si256(eq_len, eq_len) == 0 {
+                return 0.0;
+            }
             let gt1_ps = _mm256_castsi256_ps(gt1);
             let cf = _mm256_cvtepi32_ps(v);
             let safe_cf = _mm256_blendv_ps(one_f, cf, gt1_ps);
@@ -2024,6 +2600,7 @@ pub(crate) fn reduce_profile_from_hist(
     len: usize,
     level: SimdLevel,
 ) -> (f32, f32, u64, u32, u16, u8, [u32; 16], [u32; 16]) {
+    let level = effective_simd_level(level);
     #[cfg(target_arch = "x86_64")]
     {
         if len < (1usize << 31) {
@@ -2040,7 +2617,7 @@ pub(crate) fn reduce_profile_from_hist(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 unsafe fn reduce_profile_from_hist_avx512(
     hist: &[u32; 256],
     len: usize,
@@ -2054,14 +2631,15 @@ unsafe fn reduce_profile_from_hist_avx512(
     let mut sum_cl2_v = _mm512_setzero_ps();
     let mut sum_c2_v = zero_i;
     let mut max_c_v = zero_i;
+    let mut lo_nib_v = zero_i;
+    let mut cls_acc128 = _mm_setzero_si128();
     let mut sum_ch = 0.0f32;
     let mut unique = 0u16;
-    let mut class_mask = 0u8;
     let mut hi_nib = [0u32; 16];
-    let mut lo_nib = [0u32; 16];
 
-    let mut i = 0usize;
-    while i < 256 {
+    // Treat `[u32; 256]` as a 16×16 matrix: column sum -> `lo_nib`, row sum -> `hi_nib`.
+    for (r, hi_slot) in hi_nib.iter_mut().enumerate() {
+        let i = r * 16;
         let v = unsafe { _mm512_loadu_si512(hist.as_ptr().add(i).cast::<__m512i>()) };
         let gt0 = _mm512_cmpgt_epi32_mask(v, zero_i);
         if gt0 != 0 {
@@ -2072,16 +2650,11 @@ unsafe fn reduce_profile_from_hist_avx512(
             let sq_odd = _mm512_mul_epu32(v_odd, v_odd);
             sum_c2_v = _mm512_add_epi64(sum_c2_v, _mm512_add_epi64(sq_even, sq_odd));
 
-            let mut m0 = gt0;
-            while m0 != 0 {
-                let lane = m0.trailing_zeros() as usize;
-                let b = i + lane;
-                let c = hist[b];
-                class_mask |= ASCII_CLASS_LUT[b];
-                hi_nib[b >> 4] += c;
-                lo_nib[b & 0x0F] += c;
-                m0 &= m0 - 1;
-            }
+            lo_nib_v = _mm512_add_epi32(lo_nib_v, v);
+            *hi_slot = _mm512_reduce_add_epi32(v) as u32;
+            let cls_16 =
+                unsafe { _mm_maskz_loadu_epi8(gt0, ASCII_CLASS_LUT.as_ptr().add(i).cast()) };
+            cls_acc128 = _mm_or_si128(cls_acc128, cls_16);
 
             let gt1 = _mm512_cmpgt_epi32_mask(v, one_i);
             if gt1 != 0 {
@@ -2098,8 +2671,16 @@ unsafe fn reduce_profile_from_hist_avx512(
                 }
             }
         }
-        i += 16;
     }
+
+    let mut lo_nib = [0u32; 16];
+    unsafe { _mm512_storeu_si512(lo_nib.as_mut_ptr().cast::<__m512i>(), lo_nib_v) };
+
+    let mut cw = (_mm_cvtsi128_si64(cls_acc128) | _mm_extract_epi64::<1>(cls_acc128)) as u64;
+    cw |= cw >> 32;
+    cw |= cw >> 16;
+    cw |= cw >> 8;
+    let class_mask = (cw & 0xFF) as u8;
 
     let sum_cl2 = _mm512_reduce_add_ps(sum_cl2_v);
     let mut sq_lanes = [0u64; 8];
@@ -2108,13 +2689,21 @@ unsafe fn reduce_profile_from_hist_avx512(
     let max_c = _mm512_reduce_max_epu32(max_c_v);
 
     let nf = len as f32;
-    let h0 = (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0);
-    let h_psi = (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0);
+    let h0 = if unique <= 1 {
+        0.0
+    } else {
+        (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0)
+    };
+    let h_psi = if unique <= 1 {
+        0.0
+    } else {
+        (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0)
+    };
     (h0, h_psi, sum_c2, max_c, unique, class_mask, hi_nib, lo_nib)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt")]
 unsafe fn reduce_profile_from_hist_avx2(
     hist: &[u32; 256],
     len: usize,
@@ -2192,8 +2781,16 @@ unsafe fn reduce_profile_from_hist_avx2(
     let max_c = max_lanes.into_iter().max().unwrap_or(0);
 
     let nf = len as f32;
-    let h0 = (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0);
-    let h_psi = (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0);
+    let h0 = if unique <= 1 {
+        0.0
+    } else {
+        (fast_log2_u32(len as u32) - sum_cl2 / nf).clamp(0.0, 8.0)
+    };
+    let h_psi = if unique <= 1 {
+        0.0
+    } else {
+        (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0)
+    };
     (h0, h_psi, sum_c2, max_c, unique, class_mask, hi_nib, lo_nib)
 }
 
@@ -2235,8 +2832,14 @@ fn reduce_profile_from_hist_scalar(
     } else {
         fast_log2_f32(len as f32)
     };
-    let h0 = (log2_n - sum_cl2 / nf).clamp(0.0, 8.0);
-    let h_psi = if len <= u32::MAX as usize {
+    let h0 = if unique <= 1 {
+        0.0
+    } else {
+        (log2_n - sum_cl2 / nf).clamp(0.0, 8.0)
+    };
+    let h_psi = if unique <= 1 {
+        0.0
+    } else if len <= u32::MAX as usize {
         (harmonic_div_ln2(len as u32) - sum_ch / nf).clamp(0.0, 8.0)
     } else {
         h0
