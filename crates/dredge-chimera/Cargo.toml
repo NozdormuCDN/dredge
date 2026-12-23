@@ -3,6 +3,8 @@ name = "dredge-chimera"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Pure-Rust capture-group, backreference, and lookaround engine accelerated by dredge-ng prefiltering"
 
 [dependencies]
 fancy-regex.workspace = true

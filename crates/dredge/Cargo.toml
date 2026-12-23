@@ -1,8 +1,16 @@
 [package]
-name = "dredge"
+name = "dredge-ng"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "Pure-Rust multi-pattern regex, multi-literal, SOM, and fuzzy matching engine with multi-ISA runtime SIMD dispatch"
+keywords = ["regex", "simd", "multi-pattern", "hyperscan", "matching"]
+categories = ["text-processing", "algorithms"]
+
+[lib]
+name = "dredge"
 
 [dependencies]
 bitflags.workspace = true
