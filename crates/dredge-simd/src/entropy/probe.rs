@@ -4,9 +4,9 @@
 use crate::entropy::math::{entropy_from_16, fast_log2_u32, fold_ascii_byte};
 use crate::entropy::profile::shannon_entropy_with_level;
 use crate::entropy::simd_hist16::count_nibbles_pair_simd;
-use crate::platform::{SimdLevel, host_platform};
+use crate::platform::{SimdLevel, effective_simd_level, host_platform};
 #[cfg(target_arch = "x86_64")]
-use crate::platform::{effective_simd_level, host_has_avx512_gfni, host_has_avx512_icelake};
+use crate::platform::{host_has_avx512_gfni, host_has_avx512_icelake};
 
 /// Lowercase ASCII letters (`a..=z`).
 pub const ASCII_CLASS_LOWER: u8 = 1 << 0;
