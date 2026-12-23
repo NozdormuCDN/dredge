@@ -15,7 +15,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Pure Rust](https://img.shields.io/badge/FFI-Zero_C_Dependencies-brightgreen)]()
 [![SIMD](https://img.shields.io/badge/SIMD-SSE4.2_%7C_AVX2_%7C_AVX--512VBMI_%7C_NEON-blue)]()
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 
 **[English](#english)** · **[简体中文](#简体中文)** · **[Architecture Index](docs/architecture-261206.md)**
 
@@ -441,4 +441,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## License
 
-Licensed under the **[Apache License, Version 2.0](LICENSE)** (`Apache-2.0`).
+Licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`LicenseRef-MITNC-1.0`).

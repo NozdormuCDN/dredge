@@ -2,7 +2,7 @@
 name = "dredge-simd"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 description = "Runtime-dispatched multi-ISA SIMD byte accelerators and entropy kernels for dredge-ng"
 

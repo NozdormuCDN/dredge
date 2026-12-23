@@ -8,9 +8,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
-license = "Apache-2.0"
+license-file = "LICENSE"
 repository = "https://github.com/NozdormuCDN/dredge"
 
 [workspace.dependencies]
@@ -28,6 +28,6 @@ rustc-hash = "2.1"
 smallvec = "1.13"
 thiserror = "2.0"
 winnow = "1.0"
-dredge-simd = { version = "0.9.0", path = "crates/dredge-simd" }
-dredge-syntax = { version = "0.9.0", path = "crates/dredge-syntax" }
-dredge = { package = "dredge-ng", version = "0.9.0", path = "crates/dredge" }
+dredge-simd = { version = "0.9.1", path = "crates/dredge-simd" }
+dredge-syntax = { version = "0.9.1", path = "crates/dredge-syntax" }
+dredge = { package = "dredge-ng", version = "0.9.1", path = "crates/dredge" }

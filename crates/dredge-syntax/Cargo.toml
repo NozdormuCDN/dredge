@@ -2,7 +2,7 @@
 name = "dredge-syntax"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 description = "Pure-Rust PCRE lexical normalizer, HIR lowering, and boolean logical expression parser for dredge-ng"
 

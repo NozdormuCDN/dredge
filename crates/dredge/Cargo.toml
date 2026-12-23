@@ -2,7 +2,7 @@
 name = "dredge-ng"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 readme = "../../README.md"
 description = "Pure-Rust multi-pattern regex, multi-literal, SOM, and fuzzy matching engine with multi-ISA runtime SIMD dispatch"

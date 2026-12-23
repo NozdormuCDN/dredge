@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-chimera"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "dredge-ng",
  "dredge-syntax",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-ng"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-simd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytemuck",
  "memchr",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-syntax"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bitflags",
  "regex-syntax",
