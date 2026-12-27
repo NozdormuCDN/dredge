@@ -135,6 +135,8 @@ fn pcre_normalization_obeys_search_anchors_and_preserves_escape_boundaries() {
     assert!(builder.build(r"(?m:foo$)").unwrap().is_match(b"foo\nbar"));
     assert!(builder.build(r"\p{Greek}+").unwrap().is_match("αβ"));
     assert!(builder.build(r"\cA").unwrap().is_match(b"\x01"));
+    let utf8 = builder.unicode(false).build(r"(*UTF8)(.)").unwrap();
+    assert_eq!(utf8.find("文").unwrap().range(), 0..3);
     for pattern in [r"\c文", r"[\c文]", r"\K", r"\R", r"\Z"] {
         assert!(builder.build(pattern).is_err(), "{pattern}");
     }

@@ -23,7 +23,13 @@ impl<'a> Source<'a> {
                 expression: Cow::Borrowed(expression),
                 flags,
             },
-            Dialect::Pcre => Self::pcre(expression, flags, Anchors::Search),
+            Dialect::Pcre => {
+                let mut source = Self::pcre(expression, flags, Anchors::Search);
+                if source.flags.contains(PatternFlags::UTF8) {
+                    source.flags.insert(PatternFlags::UCP);
+                }
+                source
+            }
         }
     }
 

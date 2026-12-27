@@ -113,10 +113,7 @@ impl ChimeraCompiler {
         parser.utf8(false);
         for (index, pattern) in patterns.iter().enumerate() {
             let id = pattern.id;
-            let mut source = Source::new(pattern.expression, Dialect::Pcre, pattern.flags);
-            if source.flags.contains(PatternFlags::UTF8) {
-                source.flags.insert(PatternFlags::UCP);
-            }
+            let source = Source::new(pattern.expression, Dialect::Pcre, pattern.flags);
             let mut prefiltered = false;
             let engine = match source.parse(&parser) {
                 Ok(hir) => {
@@ -140,10 +137,17 @@ impl ChimeraCompiler {
                     Engine::Regular(re)
                 }
                 Err(err) => {
-                    if !matches!(err.as_ref(), regex_syntax::Error::Parse(err) if matches!(err.kind(),
-                        ErrorKind::UnsupportedBackreference | ErrorKind::UnsupportedLookAround
-                        | ErrorKind::FlagUnrecognized | ErrorKind::EscapeUnrecognized
-                    )) {
+                    let extension = match err.as_ref() {
+                        regex_syntax::Error::Parse(error) => matches!(
+                            error.kind(),
+                            ErrorKind::UnsupportedBackreference
+                                | ErrorKind::UnsupportedLookAround
+                                | ErrorKind::FlagUnrecognized
+                                | ErrorKind::EscapeUnrecognized
+                        ),
+                        _ => false,
+                    };
+                    if !extension {
                         return Err(ChimeraError::Compile {
                             id,
                             message: err.to_string(),
