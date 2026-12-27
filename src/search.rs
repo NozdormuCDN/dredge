@@ -233,6 +233,7 @@ impl Regex {
         RegexBuilder::new().build(pattern)
     }
 
+    #[inline]
     pub(crate) fn input<'h>(&self, input: impl Into<Input<'h>>) -> Input<'h> {
         let mut input = input.into();
         if let SearchStart::RequiredByte { offset, byte } = self.start
@@ -304,6 +305,12 @@ pub struct RegexSet {
     ids: Box<[PatternId]>,
 }
 
+#[derive(Debug)]
+pub struct SetMatches {
+    membership: PatternSet,
+    ids: Vec<PatternId>,
+}
+
 impl RegexSet {
     pub fn new<S: AsRef<str>>(patterns: impl IntoIterator<Item = S>) -> Result<Self, CompileError> {
         RegexBuilder::new().build_set(patterns)
@@ -314,11 +321,36 @@ impl RegexSet {
     }
 
     pub fn matches<'h>(&self, input: impl Into<Input<'h>>) -> Vec<PatternId> {
-        let mut matches = PatternSet::new(self.ids.len());
+        let mut matches = self.create_matches();
+        self.matches_read(&mut matches, input);
+        matches.ids
+    }
+
+    pub fn create_matches(&self) -> SetMatches {
+        SetMatches {
+            membership: PatternSet::new(self.ids.len()),
+            ids: Vec::new(),
+        }
+    }
+
+    pub fn matches_read<'s, 'h>(
+        &self,
+        matches: &'s mut SetMatches,
+        input: impl Into<Input<'h>>,
+    ) -> &'s [PatternId] {
+        if matches.membership.capacity() < self.ids.len() {
+            matches.membership = PatternSet::new(self.ids.len());
+        } else {
+            matches.membership.clear();
+        }
+        matches.ids.clear();
         self.regex
             .inner
-            .which_overlapping_matches(&self.regex.input(input), &mut matches);
-        matches.iter().map(|id| self.ids[id.as_usize()]).collect()
+            .which_overlapping_matches(&self.regex.input(input), &mut matches.membership);
+        matches
+            .ids
+            .extend(matches.membership.iter().map(|id| self.ids[id.as_usize()]));
+        &matches.ids
     }
 }
 

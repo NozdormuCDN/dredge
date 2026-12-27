@@ -33,6 +33,6 @@ pub use common::{
     host_platform,
 };
 #[cfg(feature = "search")]
-pub use search::{Captures, Match, Regex, RegexBuilder, RegexSet};
+pub use search::{Captures, Match, Regex, RegexBuilder, RegexSet, SetMatches};
 pub use som::SOM_PAST_HORIZON;
 pub use syntax::{Dialect, fuse_chain_ere};

@@ -6,6 +6,7 @@ use crate::{
 use fancy_regex::{
     BytesMode, Regex as FancyRegex, RegexBuilder as FancyRegexBuilder, RuntimeError,
 };
+use fixedbitset::FixedBitSet;
 use regex_automata::{meta, util::iter::Searcher};
 use regex_syntax::{ParserBuilder, ast::ErrorKind, hir::literal::Extractor};
 use smallvec::SmallVec;
@@ -76,7 +77,6 @@ enum Engine {
 struct Rule {
     id: PatternId,
     singlematch: bool,
-    prefiltered: bool,
     engine: Engine,
 }
 
@@ -108,13 +108,14 @@ impl ChimeraCompiler {
 
         let mut rules = Vec::with_capacity(patterns.len());
         let mut prefixes = Vec::new();
+        let mut unconditional = FixedBitSet::with_capacity(patterns.len());
+        unconditional.insert_range(..);
         let builder = RegexBuilder::new();
         let mut parser = ParserBuilder::new();
         parser.utf8(false);
         for (index, pattern) in patterns.iter().enumerate() {
             let id = pattern.id;
             let source = Source::new(pattern.expression, Dialect::Pcre, pattern.flags);
-            let mut prefiltered = false;
             let engine = match source.parse(&parser) {
                 Ok(hir) => {
                     let mut seq = Extractor::new().extract(&hir);
@@ -131,7 +132,7 @@ impl ChimeraCompiler {
                             && !lits.is_empty()
                             && lits.iter().all(|lit| !lit.is_empty())
                         {
-                            prefiltered = true;
+                            unconditional.set(index, false);
                             prefixes.push((index as u32, seq));
                         }
                     }
@@ -177,7 +178,6 @@ impl ChimeraCompiler {
             rules.push(Rule {
                 id,
                 singlematch: pattern.flags.contains(PatternFlags::SINGLEMATCH),
-                prefiltered,
                 engine,
             });
         }
@@ -200,6 +200,7 @@ impl ChimeraCompiler {
         Ok(ChimeraDatabase {
             mode: self.mode,
             prefilter,
+            unconditional,
             rules: rules.into(),
         })
     }
@@ -208,6 +209,7 @@ impl ChimeraCompiler {
 pub struct ChimeraDatabase {
     mode: CaptureMode,
     prefilter: Option<Database<Block>>,
+    unconditional: FixedBitSet,
     rules: Arc<[Rule]>,
 }
 
@@ -216,13 +218,13 @@ type Pending = BinaryHeap<Reverse<(u64, u64, usize)>>;
 pub struct ChimeraScratch {
     owner: Weak<[Rule]>,
     prefilter: Scratch,
+    candidates: FixedBitSet,
     states: Vec<RuleScratch>,
     pending: Pending,
 }
 
 #[derive(Default)]
 struct RuleScratch {
-    candidate: bool,
     regular: Option<Box<(meta::Cache, Option<Captures>)>>,
     spans: Vec<Option<CaptureSpan>>,
 }
@@ -330,6 +332,7 @@ impl ChimeraDatabase {
     pub fn alloc_scratch(&self) -> ChimeraScratch {
         ChimeraScratch {
             owner: Arc::downgrade(&self.rules),
+            candidates: self.unconditional.clone(),
             prefilter: self
                 .prefilter
                 .as_ref()
@@ -343,20 +346,60 @@ impl ChimeraDatabase {
         &self,
         data: &[u8],
         scratch: &mut ChimeraScratch,
-    ) -> Result<(), ScanError> {
+    ) -> Result<usize, ScanError> {
         if !std::ptr::eq(scratch.owner.as_ptr(), Arc::as_ptr(&self.rules)) {
             return Err(ScanError::IncompatibleScratch);
         }
-        for (state, rule) in scratch.states.iter_mut().zip(self.rules.iter()) {
-            state.candidate = !rule.prefiltered;
-        }
         if let Some(db) = &self.prefilter {
+            scratch.candidates.clone_from(&self.unconditional);
             db.scan(data, &mut scratch.prefilter, |ev| {
-                scratch.states[ev.id.0 as usize].candidate = true;
+                scratch.candidates.insert(ev.id.0 as usize);
                 ScanControl::Continue
             })?;
+            return Ok(scratch.candidates.count_ones(..));
         }
-        Ok(())
+        Ok(self.rules.len())
+    }
+
+    #[inline]
+    fn cursor<'r, 'h>(
+        &self,
+        rule: &'r Rule,
+        state: &'r mut RuleScratch,
+        data: &'h [u8],
+    ) -> Option<Cursor<'r, 'h>> {
+        let matches = match &rule.engine {
+            Engine::Regular(re) => {
+                let input = re.input(data);
+                if input.is_done() {
+                    return None;
+                }
+                let (cache, caps) = state
+                    .regular
+                    .get_or_insert_with(|| {
+                        Box::new((
+                            re.inner.create_cache(),
+                            (self.mode == CaptureMode::Groups).then(|| re.create_captures()),
+                        ))
+                    })
+                    .as_mut();
+                Matches::Regular {
+                    re: &re.inner,
+                    searcher: Searcher::new(input),
+                    cache,
+                    caps: caps.as_mut(),
+                }
+            }
+            Engine::Fancy(re) => match self.mode {
+                CaptureMode::Groups => Matches::FancyGroups(re.captures_iter(data)),
+                CaptureMode::NoGroups => Matches::Fancy(re.find_iter(data)),
+            },
+        };
+        Some(Cursor {
+            rule,
+            matches,
+            spans: &mut state.spans,
+        })
     }
 
     pub fn scan<F>(
@@ -368,47 +411,17 @@ impl ChimeraDatabase {
     where
         F: FnMut(CaptureEvent<'_>) -> ScanControl,
     {
-        self.select_candidates(data, scratch)?;
+        let count = self.select_candidates(data, scratch)?;
         let pending = &mut scratch.pending;
         pending.clear();
-        let mut cursors = SmallVec::<[Cursor; 4]>::new();
-        for (rule, state) in self.rules.iter().zip(&mut scratch.states) {
-            if !state.candidate {
-                continue;
-            }
-            let matches = match &rule.engine {
-                Engine::Regular(re) => {
-                    let input = re.input(data);
-                    if input.is_done() {
-                        continue;
-                    }
-                    let (cache, caps) = state
-                        .regular
-                        .get_or_insert_with(|| {
-                            Box::new((
-                                re.inner.create_cache(),
-                                (self.mode == CaptureMode::Groups).then(|| re.create_captures()),
-                            ))
-                        })
-                        .as_mut();
-                    Matches::Regular {
-                        re: &re.inner,
-                        searcher: Searcher::new(input),
-                        cache,
-                        caps: caps.as_mut(),
-                    }
-                }
-                Engine::Fancy(re) => match self.mode {
-                    CaptureMode::Groups => Matches::FancyGroups(re.captures_iter(data)),
-                    CaptureMode::NoGroups => Matches::Fancy(re.find_iter(data)),
-                },
+        if count == 1 {
+            let index = if self.rules.len() == 1 {
+                0
+            } else {
+                scratch.candidates.minimum().unwrap()
             };
-            let mut cursor = Cursor {
-                rule,
-                matches,
-                spans: &mut state.spans,
-            };
-            if self.rules.len() == 1 {
+            let rule = &self.rules[index];
+            if let Some(mut cursor) = self.cursor(rule, &mut scratch.states[index], data) {
                 while let Some(event) = cursor.advance()? {
                     if on_match(event) == ScanControl::Terminate {
                         return Ok(ScanStatus::Terminated);
@@ -417,8 +430,19 @@ impl ChimeraDatabase {
                         break;
                     }
                 }
-                return Ok(ScanStatus::Completed);
             }
+            return Ok(ScanStatus::Completed);
+        }
+        let mut cursors = SmallVec::<[Cursor; 4]>::with_capacity(count);
+        let mut states = scratch.states.iter_mut();
+        let mut next = 0;
+        for index in scratch.candidates.ones() {
+            let rule = &self.rules[index];
+            let state = states.nth(index - next).unwrap();
+            next = index + 1;
+            let Some(mut cursor) = self.cursor(rule, state, data) else {
+                continue;
+            };
             cursor.enqueue(cursors.len(), pending)?;
             cursors.push(cursor);
         }
