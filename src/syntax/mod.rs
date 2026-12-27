@@ -1,7 +1,9 @@
+pub(crate) mod hir;
 pub mod logical;
 pub mod parser;
 pub mod types;
 
+pub use hir::Dialect;
 pub use logical::{LogicalOp, LogicalParseError, parse_logical_combination};
 pub use parser::{
     ExtractedLiterals, ParsedRegex, SyntaxParseError, normalize_pcre_escapes, parse_regex_pattern,

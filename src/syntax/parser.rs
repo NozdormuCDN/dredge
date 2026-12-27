@@ -1,3 +1,4 @@
+use super::hir::{Dialect, Source};
 use crate::syntax::types::{PatternFlags, PatternId};
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
@@ -67,7 +68,7 @@ fn try_unwrap_full_caseless_group(expr: &str) -> Option<&str> {
     (depth == 1 && !in_class).then_some(inner)
 }
 
-fn strip_control_verbs(mut expr: &str, mut flags: PatternFlags) -> (&str, PatternFlags) {
+pub(super) fn strip_control_verbs(mut expr: &str, mut flags: PatternFlags) -> (&str, PatternFlags) {
     loop {
         if let Some(rest) = expr.strip_prefix("(*UTF8)") {
             flags |= PatternFlags::UTF8;
@@ -624,47 +625,30 @@ pub fn parse_regex_pattern(
     raw_expr: &str,
     flags: PatternFlags,
 ) -> Result<ParsedRegex, SyntaxParseError> {
-    let (stripped, effective_flags) = strip_control_verbs(raw_expr, flags);
+    let mut source = Source::new(raw_expr, Dialect::Pcre, flags);
+    let effective_flags = source.flags;
     let ucp = effective_flags.contains(PatternFlags::UCP);
     let utf8 = effective_flags.contains(PatternFlags::UTF8) || ucp;
-    let multiline = effective_flags.contains(PatternFlags::MULTILINE);
-    let normalized = normalize_pcre_escapes_with_mode(stripped, multiline, utf8);
     let prefilter = effective_flags.contains(PatternFlags::PREFILTER);
-
-    let mut pb = ParserBuilder::new();
-    pb.utf8(false)
-        .unicode(ucp)
-        .case_insensitive(effective_flags.contains(PatternFlags::CASELESS))
-        .dot_matches_new_line(effective_flags.contains(PatternFlags::DOTALL))
-        .multi_line(multiline);
-
-    let raw_hir = pb
-        .build()
-        .parse(&normalized)
+    let parser = ParserBuilder::new();
+    let raw_hir = source
+        .parse(&parser)
         .map_err(|e| SyntaxParseError::Regex(e.to_string()))?;
 
     let hir = rewrite_hir(raw_hir, prefilter, utf8 && !ucp);
 
-    let extracted =
-        if effective_flags.contains(PatternFlags::CASELESS) && !ucp && !normalized.contains("-i") {
-            let mut cs_pb = ParserBuilder::new();
-            cs_pb
-                .utf8(false)
-                .unicode(false)
-                .case_insensitive(false)
-                .dot_matches_new_line(effective_flags.contains(PatternFlags::DOTALL))
-                .multi_line(multiline);
-            if let Ok(cs_raw) = cs_pb.build().parse(&normalized) {
-                let cs_hir = rewrite_hir(cs_raw, prefilter, utf8);
-                let mut ext = extract_literals(&cs_hir);
-                ext.literals_caseless = true;
-                ext
-            } else {
-                extract_literals(&hir)
-            }
-        } else {
-            extract_literals(&hir)
-        };
+    source.flags.remove(PatternFlags::CASELESS);
+    let extracted = if effective_flags.contains(PatternFlags::CASELESS)
+        && !ucp
+        && !source.expression.contains("-i")
+        && let Ok(cs_raw) = source.parse(&parser)
+    {
+        let mut literals = extract_literals(&rewrite_hir(cs_raw, prefilter, utf8));
+        literals.literals_caseless = true;
+        literals
+    } else {
+        extract_literals(&hir)
+    };
 
     Ok(ParsedRegex {
         id,
