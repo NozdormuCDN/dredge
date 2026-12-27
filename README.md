@@ -17,7 +17,7 @@
 [![SIMD](https://img.shields.io/badge/SIMD-SSE4.2_%7C_AVX2_%7C_AVX--512VBMI_%7C_NEON-blue)]()
 [![License](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 
-**[English](#english)** · **[简体中文](#简体中文)** · **[Architecture Index](docs/architecture-261206.md)**
+**[English](#english)** · **[简体中文](#简体中文)** · **[Search and captures](docs/search-261227.md)** · **[Architecture Index](docs/architecture-261206.md)**
 
 </div>
 
@@ -31,6 +31,7 @@
 
 ### Key Highlights
 
+- **Byte search** — Use `Regex` for leftmost-first matches and named captures or `RegexSet` to identify every matching rule. [Search and scan contracts](docs/search-261227.md)
 - **100% Pure Rust, Zero C FFI** — No `libc`, no `*-sys` bindings, no C++ toolchain required. Cross-compiles cleanly with standard `cargo`.
 - **Multi-ISA Runtime SIMD Dispatch** — Automatic runtime CPU feature detection (`Scalar`, `x86_64` `SSE4.2` / `AVX2` / `AVX-512BW` / `AVX-512VBMI`, `aarch64` `NEON`) powering `Vermicelli`, `Shufti`, `Truffle`, `PackedPair`, `Flood`, `Teddy`, `FDR`, and `Sheng`/`Sheng64`.
 - **Hybrid Multi-Engine Architecture** — Combines Rose literal-anchored decomposition, multi-literal HWLM engines (`SEP`, `Noodle`, `TeddySlim` / `TeddyFat` / `TeddyFat512`, `Harry`, `FDR` 2B/3B-Trigram, $\tau=8$ `Sync` + `PtrHash` / `MorphisHash-Flat`), specialized finite automata (`Hyperflex` LU-MFPT 16/64/128, `CsA` synchronized counting-set automata, `Sheng`/`Sheng64`, `McClellan`, `LimEx` + zero-allocation `FunnelTable` `LazyDfaCache`, `LBR` / `Castle`), and an `ERE#`/`EREQ` symbolic-derivative frontend (`Pattern::ere`, `fuse_chain_ere`, lookaround `LNF` lowering, and subsumption pruning).
@@ -41,17 +42,20 @@
 
 ```mermaid
 flowchart LR
-    P["Patterns<br/>(@rx / @lit / Logical / Fuzzy)"] --> S["dredge-syntax<br/>PCRE Normalizer & HIR"]
+    P["Patterns"] --> S["dredge::syntax<br/>Rust and PCRE subset"]
+    S --> M["dredge::search<br/>regex-automata Meta"]
+    M --> CH["Chimera capture streams"]
+    S --> F["fancy-regex"] --> CH
     S --> C["Compiler<br/>Glushkov NFA & Rose Decomposer"]
     C --> R["Rose Hybrid Engine<br/>Anchored / Chains / Suffixes / Outfixes"]
     R --> L["HWLM Literal Engines<br/>SEP · Noodle · Teddy · FDR"]
     R --> A["Automata Engines<br/>Sheng/64 · McClellan · LimEx · LBR"]
     L --> H["dredge-simd<br/>SSE4.2 · AVX2 · AVX-512VBMI · NEON"]
     A --> H
-    R --> CH["dredge-chimera<br/>Prefilter + PikeVM / FancyRegex Captures"]
+    R -->|Literal candidates| CH
 ```
 
-For the full module-to-file architecture index, see [docs/architecture-261206.md](docs/architecture-261206.md).
+See the [search and scan contracts](docs/search-261227.md) and the [native architecture index from December 2026](docs/architecture-261206.md).
 
 ### Crate Modules (`dredge-ng`, lib name `dredge`)
 
@@ -60,7 +64,8 @@ For the full module-to-file architecture index, see [docs/architecture-261206.md
 | **core (`dredge`)** | [`src/`](src) | `#![forbid(unsafe_op_in_unsafe_fn)]` | Core hybrid engine, Rose/HWLM/Automata/SOM/Fuzzy compilers & runtimes, public SDK |
 | **`dredge::simd`** | [`src/simd/`](src/simd) | Runtime-dispatched SIMD | Hardware abstraction layer & byte accelerators (`Vermicelli`, `Shufti`, `Truffle`, `PackedPair`, `Flood`) |
 | **`dredge::syntax`** | [`src/syntax/`](src/syntax) | `#[forbid(unsafe_code)]` | Canonical pattern types, PCRE lexical normalizer, HIR lowering, boolean logical expression parser |
-| **`dredge::chimera`** (`feature = "chimera"`) | [`src/chimera.rs`](src/chimera.rs) | `#[forbid(unsafe_code)]` | Hybrid capture-group, backreference, and lookaround engine backed by a `dredge` prefilter |
+| **`dredge::search`** (default feature) | [`src/search.rs`](src/search.rs) | `#[forbid(unsafe_code)]` | Byte search, capture groups and pattern sets |
+| **`dredge::chimera`** (`feature = "chimera"`) | [`src/chimera.rs`](src/chimera.rs) | `#[forbid(unsafe_code)]` | Ordered capture callbacks, backreferences and lookarounds |
 
 ### Quick Start
 
@@ -205,7 +210,7 @@ Measured back-to-back on **Intel Xeon Gold 6330 @ 2.00GHz** (`icelake-server`, `
 | **Automata Engines** | `Hyperflex` (LU-MFPT 16/64/128), `CsA` (synchronized counting-set automata), `Sheng` / `Sheng64`, `McClellan` DFA, `LimEx` NFA + `FunnelTable` zero-alloc `LazyDfaCache`, `LBR` / `Castle` |
 | **Extended Semantics** | `SOM_LEFTMOST` (`Small` / `Medium` / `Large`), `SINGLEMATCH`, `QUIET`, `EXTENDED_BOOL` (`Pattern::ere`, `fuse_chain_ere`, `&` / `~` / lookarounds), `ExprExt` (`min_offset`, `max_offset`, `min_length`, `edit_distance`, `hamming_distance`) |
 | **Logical Combinations** | Arbitrary boolean expressions (`&`, `\|`, `!`, parentheses) over sub-pattern IDs with subsumption pruning |
-| **Chimera Captures** | Full capture groups, backreferences, and lookarounds accelerated by `dredge` prefiltering |
+| **Chimera Captures** | [Per-rule captures, event ordering and backtracking limits](docs/search-261227.md#chimera-callbacks) |
 
 ### 2026-12-19 Frozen Baseline Verification Summary
 
@@ -255,7 +260,9 @@ flowchart LR
     R --> A["自动机引擎<br/>Sheng/64 · McClellan · LimEx · LBR"]
     L --> H["dredge-simd<br/>SSE4.2 · AVX2 · AVX-512VBMI · NEON"]
     A --> H
-    R --> CH["dredge-chimera<br/>预过滤 + PikeVM / FancyRegex 捕获组"]
+    S --> M["dredge::search<br/>regex-automata Meta"] --> CH["Chimera"]
+    S --> F["fancy-regex"] --> CH
+    R -->|Literal candidates| CH
 ```
 
 完整源码与模块索引请参阅 [docs/architecture-261206.md](docs/architecture-261206.md)。
@@ -412,7 +419,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | **自动机引擎** | `Hyperflex`（LU-MFPT 16/64/128）、`CsA`（同步计数集自动机）、`Sheng`/`Sheng64`、`McClellan` DFA、`LimEx` NFA + `FunnelTable` 零分配 `LazyDfaCache`、`LBR` / `Castle` |
 | **扩展语义** | `SOM_LEFTMOST`（`Small` / `Medium` / `Large`）、`SINGLEMATCH`、`QUIET`、`EXTENDED_BOOL`（`Pattern::ere`、`fuse_chain_ere`、`&` / `~` / 环视）、`ExprExt`（`min_offset`、`max_offset`、`min_length`、`edit_distance`、`hamming_distance`） |
 | **逻辑组合** | 基于子规则 ID 的任意布尔逻辑表达式（`&`、`\|`、`!` 与括号嵌套）与包含裁剪 |
-| **Chimera 捕获** | 完整捕获组、反向引用与环视，由 `dredge` 预过滤引擎加速 |
+| **Chimera 捕获** | [Chimera callbacks](docs/search-261227.md#chimera-callbacks) |
 
 ### 2026-12-19 冻结基线验证摘要
 
