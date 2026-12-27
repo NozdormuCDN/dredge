@@ -13,17 +13,37 @@ categories = ["text-processing", "algorithms"]
 name = "dredge"
 path = "src/lib.rs"
 
+[[bin]]
+name = "dredge"
+path = "src/bin/dredge/main.rs"
+required-features = ["cli"]
+
 [features]
 default = ["search"]
 search = ["dep:regex-automata"]
 chimera = ["search", "dep:fancy-regex"]
+cli = [
+    "search",
+    "dep:clap",
+    "dep:grep-cli",
+    "dep:grep-matcher",
+    "dep:grep-printer",
+    "dep:grep-searcher",
+    "dep:ignore",
+]
 
 [dependencies]
 bitflags = "2.6"
 bytemuck = { version = "1.21", features = ["derive"] }
+clap = { version = "4.6", optional = true, default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 crc32fast = "1.4"
 fancy-regex = { version = "0.21", optional = true }
 fixedbitset = "0.5"
+grep-cli = { version = "0.1.13", optional = true }
+grep-matcher = { version = "0.1.10", optional = true }
+grep-printer = { version = "0.3.2", optional = true, default-features = false }
+grep-searcher = { version = "0.1.18", optional = true }
+ignore = { version = "0.4.35", optional = true }
 indexmap = "2.7"
 memchr = "2.7"
 regex-automata = { version = "0.4", optional = true }
@@ -36,6 +56,10 @@ winnow = "1.0"
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }
 regex-automata = "0.4"
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
 
 [[test]]
 name = "search"
