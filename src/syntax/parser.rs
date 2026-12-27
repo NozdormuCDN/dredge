@@ -1,3 +1,4 @@
+use super::hir::Source;
 use crate::syntax::types::{PatternFlags, PatternId};
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
@@ -67,7 +68,7 @@ fn try_unwrap_full_caseless_group(expr: &str) -> Option<&str> {
     (depth == 1 && !in_class).then_some(inner)
 }
 
-fn strip_control_verbs(mut expr: &str, mut flags: PatternFlags) -> (&str, PatternFlags) {
+pub(super) fn strip_control_verbs(mut expr: &str, mut flags: PatternFlags) -> (&str, PatternFlags) {
     loop {
         if let Some(rest) = expr.strip_prefix("(*UTF8)") {
             flags |= PatternFlags::UTF8;
@@ -153,6 +154,18 @@ pub fn normalize_pcre_escapes(expr: &str, multiline: bool) -> String {
 }
 
 pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: bool) -> String {
+    normalize_pcre(expr, Anchors::Native { multiline }, utf8_mode)
+}
+
+pub(super) enum Anchors {
+    #[cfg(any(feature = "search", test))]
+    Search,
+    Native {
+        multiline: bool,
+    },
+}
+
+pub(super) fn normalize_pcre(expr: &str, anchors: Anchors, utf8_mode: bool) -> String {
     let bytes = expr.as_bytes();
     let mut out = String::with_capacity(expr.len() + 16);
     let mut i = 0usize;
@@ -224,7 +237,7 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                         out.push_str("\\x00-\\x09\\x0e-\\x84\\x86-\\xff");
                         i += 2;
                     }
-                    b'c' if i + 2 < bytes.len() => {
+                    b'c' if bytes.get(i + 2).is_some_and(u8::is_ascii) => {
                         let ctrl = bytes[i + 2].to_ascii_uppercase() ^ 0x40;
                         push_hex_byte(&mut out, ctrl);
                         i += 3;
@@ -301,8 +314,16 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                     out.push_str("[^\\x2b\\x3c\\x3d\\x3e\\x7c\\x7e]");
                     i += 6;
                 }
+                b'p' | b'P' if bytes.get(i + 2) == Some(&b'{') => {
+                    out.push_str(&expr[i..i + 3]);
+                    i += 3;
+                }
                 b'Z' => {
-                    out.push_str("(?Rm:$)");
+                    out.push_str(match anchors {
+                        #[cfg(any(feature = "search", test))]
+                        Anchors::Search => r"(?=\n?\z)",
+                        Anchors::Native { .. } => "(?Rm:$)",
+                    });
                     i += 2;
                 }
                 b'e' => {
@@ -325,7 +346,7 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                     out.push_str("[^\\x0a\\x0b\\x0c\\x0d\\x85]");
                     i += 2;
                 }
-                b'c' if i + 2 < bytes.len() => {
+                b'c' if bytes.get(i + 2).is_some_and(u8::is_ascii) => {
                     let ctrl = bytes[i + 2].to_ascii_uppercase() ^ 0x40;
                     push_hex_byte(&mut out, ctrl);
                     i += 3;
@@ -361,12 +382,15 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                 b'a'
                 | b'b'
                 | b'B'
+                | b'c'
                 | b'd'
                 | b'D'
                 | b'f'
                 | b'g'
                 | b'G'
                 | b'k'
+                | b'K'
+                | b'R'
                 | b'n'
                 | b'o'
                 | b'p'
@@ -470,7 +494,7 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
             continue;
         }
 
-        if b == b'$' && !multiline {
+        if b == b'$' && matches!(anchors, Anchors::Native { multiline: false }) {
             out.push_str("(?Rm:$)");
             i += 1;
             continue;
@@ -624,47 +648,32 @@ pub fn parse_regex_pattern(
     raw_expr: &str,
     flags: PatternFlags,
 ) -> Result<ParsedRegex, SyntaxParseError> {
-    let (stripped, effective_flags) = strip_control_verbs(raw_expr, flags);
+    let multiline = flags.contains(PatternFlags::MULTILINE);
+    let mut source = Source::pcre(raw_expr, flags, Anchors::Native { multiline });
+    let effective_flags = source.flags;
     let ucp = effective_flags.contains(PatternFlags::UCP);
     let utf8 = effective_flags.contains(PatternFlags::UTF8) || ucp;
-    let multiline = effective_flags.contains(PatternFlags::MULTILINE);
-    let normalized = normalize_pcre_escapes_with_mode(stripped, multiline, utf8);
     let prefilter = effective_flags.contains(PatternFlags::PREFILTER);
-
-    let mut pb = ParserBuilder::new();
-    pb.utf8(false)
-        .unicode(ucp)
-        .case_insensitive(effective_flags.contains(PatternFlags::CASELESS))
-        .dot_matches_new_line(effective_flags.contains(PatternFlags::DOTALL))
-        .multi_line(multiline);
-
-    let raw_hir = pb
-        .build()
-        .parse(&normalized)
+    let mut parser = ParserBuilder::new();
+    parser.utf8(false);
+    let raw_hir = source
+        .parse(&parser)
         .map_err(|e| SyntaxParseError::Regex(e.to_string()))?;
 
     let hir = rewrite_hir(raw_hir, prefilter, utf8 && !ucp);
 
-    let extracted =
-        if effective_flags.contains(PatternFlags::CASELESS) && !ucp && !normalized.contains("-i") {
-            let mut cs_pb = ParserBuilder::new();
-            cs_pb
-                .utf8(false)
-                .unicode(false)
-                .case_insensitive(false)
-                .dot_matches_new_line(effective_flags.contains(PatternFlags::DOTALL))
-                .multi_line(multiline);
-            if let Ok(cs_raw) = cs_pb.build().parse(&normalized) {
-                let cs_hir = rewrite_hir(cs_raw, prefilter, utf8);
-                let mut ext = extract_literals(&cs_hir);
-                ext.literals_caseless = true;
-                ext
-            } else {
-                extract_literals(&hir)
-            }
-        } else {
-            extract_literals(&hir)
-        };
+    source.flags.remove(PatternFlags::CASELESS);
+    let extracted = if effective_flags.contains(PatternFlags::CASELESS)
+        && !ucp
+        && !source.expression.contains("-i")
+        && let Ok(cs_raw) = source.parse(&parser)
+    {
+        let mut literals = extract_literals(&rewrite_hir(cs_raw, prefilter, utf8));
+        literals.literals_caseless = true;
+        literals
+    } else {
+        extract_literals(&hir)
+    };
 
     Ok(ParsedRegex {
         id,

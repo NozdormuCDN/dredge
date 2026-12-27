@@ -15,6 +15,9 @@ pub mod entropy;
 pub mod lit;
 pub mod nfa;
 pub mod rose;
+#[cfg(feature = "search")]
+#[forbid(unsafe_code)]
+pub mod search;
 pub mod simd;
 pub mod som;
 #[forbid(unsafe_code)]
@@ -29,5 +32,7 @@ pub use common::{
     Pattern, PatternFlags, PatternId, Platform, ScanError, SimdLevel, SomHorizon, SomMode,
     host_platform,
 };
-pub use crate::syntax::fuse_chain_ere;
+#[cfg(feature = "search")]
+pub use search::{Captures, Match, Regex, RegexBuilder, RegexSet};
 pub use som::SOM_PAST_HORIZON;
+pub use syntax::{Dialect, fuse_chain_ere};

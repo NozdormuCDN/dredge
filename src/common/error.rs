@@ -21,6 +21,8 @@ pub enum CompileError {
     VacuousImpossible { id: PatternId },
     #[error("pattern {id:?} resource limit exceeded: {reason}")]
     ResourceLimit { id: PatternId, reason: &'static str },
+    #[error("could not compile pattern set: {message}")]
+    SetBuild { message: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
