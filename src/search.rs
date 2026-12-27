@@ -113,7 +113,7 @@ impl RegexBuilder {
         self
     }
 
-    fn parse(&self, id: PatternId, pattern: &str) -> Result<Hir, CompileError> {
+    fn parse_with_id(&self, id: PatternId, pattern: &str) -> Result<Hir, CompileError> {
         Source::new(pattern, self.dialect, self.flags)
             .parse(&self.parser)
             .map_err(|error| CompileError::Syntax {
@@ -122,8 +122,12 @@ impl RegexBuilder {
             })
     }
 
+    pub fn parse(&self, pattern: &str) -> Result<Hir, CompileError> {
+        self.parse_with_id(PatternId(0), pattern)
+    }
+
     pub fn build(&self, pattern: &str) -> Result<Regex, CompileError> {
-        self.build_from_hir(&self.parse(PatternId(0), pattern)?)
+        self.build_from_hir(&self.parse(pattern)?)
     }
 
     pub fn build_from_hir(&self, hir: &Hir) -> Result<Regex, CompileError> {
@@ -186,7 +190,7 @@ impl RegexBuilder {
                     reason: "duplicate pattern ID in regex set",
                 });
             }
-            hirs.push(self.parse(id, pattern.as_ref())?);
+            hirs.push(self.parse_with_id(id, pattern.as_ref())?);
         }
         let config = self
             .config

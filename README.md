@@ -17,7 +17,7 @@
 [![SIMD](https://img.shields.io/badge/SIMD-SSE4.2_%7C_AVX2_%7C_AVX--512VBMI_%7C_NEON-blue)]()
 [![License](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 
-**[English](#english)** · **[简体中文](#简体中文)** · **[Search and captures](docs/search-261227.md)** · **[Architecture Index](docs/architecture-261206.md)**
+**[English](#english)** · **[简体中文](#简体中文)** · **[CLI preview](docs/cli-261227.md)** · **[Search and captures](docs/search-261227.md)** · **[Architecture Index](docs/architecture-261206.md)**
 
 </div>
 
@@ -32,7 +32,7 @@
 ### Key Highlights
 
 - **Byte search** — Use `Regex` for leftmost-first matches and named captures or `RegexSet` to identify every matching rule. [Search and scan contracts](docs/search-261227.md)
-- **100% Pure Rust, Zero C FFI** — No `libc`, no `*-sys` bindings, no C++ toolchain required. Cross-compiles cleanly with standard `cargo`.
+- **Pure Rust matching engine** — The library builds with standard Cargo. The optional CLI uses platform bindings for file and terminal I/O.
 - **Multi-ISA Runtime SIMD Dispatch** — Automatic runtime CPU feature detection (`Scalar`, `x86_64` `SSE4.2` / `AVX2` / `AVX-512BW` / `AVX-512VBMI`, `aarch64` `NEON`) powering `Vermicelli`, `Shufti`, `Truffle`, `PackedPair`, `Flood`, `Teddy`, `FDR`, and `Sheng`/`Sheng64`.
 - **Hybrid Multi-Engine Architecture** — Combines Rose literal-anchored decomposition, multi-literal HWLM engines (`SEP`, `Noodle`, `TeddySlim` / `TeddyFat` / `TeddyFat512`, `Harry`, `FDR` 2B/3B-Trigram, $\tau=8$ `Sync` + `PtrHash` / `MorphisHash-Flat`), specialized finite automata (`Hyperflex` LU-MFPT 16/64/128, `CsA` synchronized counting-set automata, `Sheng`/`Sheng64`, `McClellan`, `LimEx` + zero-allocation `FunnelTable` `LazyDfaCache`, `LBR` / `Castle`), and an `ERE#`/`EREQ` symbolic-derivative frontend (`Pattern::ere`, `fuse_chain_ere`, lookaround `LNF` lowering, and subsumption pruning).
 - **Complete Matching Semantics** — Supports **Block**, **Streaming** (with RLE stream state compression/decompression), and **Vectored** modes; leftmost **SOM** tracking (`Small` / `Medium` / `Large` horizons); **Levenshtein & Hamming** approximate matching; **Boolean Logical Combinations** (`&`, `|`, `!`); and **Chimera** PCRE capture groups, backreferences, and lookarounds.
@@ -45,6 +45,7 @@ flowchart LR
     P["Patterns"] --> S["dredge::syntax<br/>Rust and PCRE subset"]
     S --> M["dredge::search<br/>regex-automata Meta"]
     M --> CH["Chimera capture streams"]
+    M --> CLI["dredge line search CLI"]
     S --> F["fancy-regex"] --> CH
     S --> C["Compiler<br/>Glushkov NFA & Rose Decomposer"]
     C --> R["Rose Hybrid Engine<br/>Anchored / Chains / Suffixes / Outfixes"]
@@ -68,6 +69,13 @@ See the [search and scan contracts](docs/search-261227.md) and the [native archi
 | **`dredge::chimera`** (`feature = "chimera"`) | [`src/chimera.rs`](src/chimera.rs) | `#[forbid(unsafe_code)]` | Ordered capture callbacks, backreferences and lookarounds |
 
 ### Quick Start
+
+Build the standalone search preview with the optional `cli` feature. [Usage and ripgrep compatibility](docs/cli-261227.md)
+
+```sh
+cargo build --release --locked --features cli --bin dredge
+target/release/dredge -n '^pub struct Regex' src/search.rs
+```
 
 #### 1. Multi-Pattern Block Scanning & Zero-Copy Serialization
 
