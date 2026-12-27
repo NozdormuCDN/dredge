@@ -126,6 +126,21 @@ fn dialects_options_and_preparsed_hir() {
 }
 
 #[test]
+fn pcre_normalization_obeys_search_anchors_and_preserves_escape_boundaries() {
+    let mut builder = RegexBuilder::new();
+    builder.dialect(Dialect::Pcre);
+    let re = builder.build(r"foo$").unwrap();
+    assert!(re.is_match(b"foo"));
+    assert!(!re.is_match(b"foo\nbar"));
+    assert!(builder.build(r"(?m:foo$)").unwrap().is_match(b"foo\nbar"));
+    assert!(builder.build(r"\p{Greek}+").unwrap().is_match("αβ"));
+    assert!(builder.build(r"\cA").unwrap().is_match(b"\x01"));
+    for pattern in [r"\c文", r"[\c文]", r"\K", r"\R", r"\Z"] {
+        assert!(builder.build(pattern).is_err(), "{pattern}");
+    }
+}
+
+#[test]
 fn reusable_slots_clear_on_miss_and_utf8_boundaries_are_explicit() {
     let re = RegexBuilder::new()
         .utf8(true)

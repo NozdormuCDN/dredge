@@ -229,6 +229,23 @@ fn extension_escapes_and_unicode_properties_survive_normalization() {
 }
 
 #[test]
+fn end_before_final_newline_is_distinct_from_multiline() {
+    let db = ChimeraCompiler::new(CaptureMode::NoGroups)
+        .compile(&[
+            ChimeraPattern::new(4, r"foo\Z", PatternFlags::empty()),
+            ChimeraPattern::new(8, r"foo$", PatternFlags::MULTILINE),
+        ])
+        .unwrap();
+    let mut hits = Vec::new();
+    db.scan(b"foo\nfoo\n", &mut db.alloc_scratch(), |ev| {
+        hits.push((ev.id.0, ev.to));
+        ScanControl::Continue
+    })
+    .unwrap();
+    assert_eq!(hits, [(8, 3), (4, 7), (8, 7)]);
+}
+
+#[test]
 fn scratch_belongs_to_its_database() {
     let compiler = ChimeraCompiler::new(CaptureMode::Groups);
     let pattern = ChimeraPattern::new(19, r"(ok)", PatternFlags::empty());

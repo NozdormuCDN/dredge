@@ -1,4 +1,4 @@
-use super::hir::{Dialect, Source};
+use super::hir::Source;
 use crate::syntax::types::{PatternFlags, PatternId};
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
@@ -154,6 +154,18 @@ pub fn normalize_pcre_escapes(expr: &str, multiline: bool) -> String {
 }
 
 pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: bool) -> String {
+    normalize_pcre(expr, Anchors::Native { multiline }, utf8_mode)
+}
+
+pub(super) enum Anchors {
+    #[cfg(any(feature = "search", test))]
+    Search,
+    Native {
+        multiline: bool,
+    },
+}
+
+pub(super) fn normalize_pcre(expr: &str, anchors: Anchors, utf8_mode: bool) -> String {
     let bytes = expr.as_bytes();
     let mut out = String::with_capacity(expr.len() + 16);
     let mut i = 0usize;
@@ -225,7 +237,7 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                         out.push_str("\\x00-\\x09\\x0e-\\x84\\x86-\\xff");
                         i += 2;
                     }
-                    b'c' if i + 2 < bytes.len() => {
+                    b'c' if bytes.get(i + 2).is_some_and(u8::is_ascii) => {
                         let ctrl = bytes[i + 2].to_ascii_uppercase() ^ 0x40;
                         push_hex_byte(&mut out, ctrl);
                         i += 3;
@@ -307,7 +319,11 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                     i += 3;
                 }
                 b'Z' => {
-                    out.push_str("(?Rm:$)");
+                    out.push_str(match anchors {
+                        #[cfg(any(feature = "search", test))]
+                        Anchors::Search => r"(?=\n?\z)",
+                        Anchors::Native { .. } => "(?Rm:$)",
+                    });
                     i += 2;
                 }
                 b'e' => {
@@ -330,7 +346,7 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                     out.push_str("[^\\x0a\\x0b\\x0c\\x0d\\x85]");
                     i += 2;
                 }
-                b'c' if i + 2 < bytes.len() => {
+                b'c' if bytes.get(i + 2).is_some_and(u8::is_ascii) => {
                     let ctrl = bytes[i + 2].to_ascii_uppercase() ^ 0x40;
                     push_hex_byte(&mut out, ctrl);
                     i += 3;
@@ -366,6 +382,7 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                 b'a'
                 | b'b'
                 | b'B'
+                | b'c'
                 | b'd'
                 | b'D'
                 | b'f'
@@ -477,7 +494,7 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
             continue;
         }
 
-        if b == b'$' && !multiline {
+        if b == b'$' && matches!(anchors, Anchors::Native { multiline: false }) {
             out.push_str("(?Rm:$)");
             i += 1;
             continue;
@@ -631,7 +648,8 @@ pub fn parse_regex_pattern(
     raw_expr: &str,
     flags: PatternFlags,
 ) -> Result<ParsedRegex, SyntaxParseError> {
-    let mut source = Source::new(raw_expr, Dialect::Pcre, flags);
+    let multiline = flags.contains(PatternFlags::MULTILINE);
+    let mut source = Source::pcre(raw_expr, flags, Anchors::Native { multiline });
     let effective_flags = source.flags;
     let ucp = effective_flags.contains(PatternFlags::UCP);
     let utf8 = effective_flags.contains(PatternFlags::UTF8) || ucp;

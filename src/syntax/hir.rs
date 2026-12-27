@@ -1,5 +1,5 @@
 use super::PatternFlags;
-use super::parser::{normalize_pcre_escapes_with_mode, strip_control_verbs};
+use super::parser::{Anchors, normalize_pcre, strip_control_verbs};
 use regex_syntax::{ParserBuilder, hir::Hir};
 use std::borrow::Cow;
 
@@ -16,24 +16,23 @@ pub(crate) struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
+    #[cfg(any(feature = "search", test))]
     pub fn new(expression: &'a str, dialect: Dialect, flags: PatternFlags) -> Self {
         match dialect {
             Dialect::Rust => Self {
                 expression: Cow::Borrowed(expression),
                 flags,
             },
-            Dialect::Pcre => {
-                let (pattern, flags) = strip_control_verbs(expression, flags);
-                let normalized = normalize_pcre_escapes_with_mode(
-                    pattern,
-                    flags.contains(PatternFlags::MULTILINE),
-                    flags.intersects(PatternFlags::UTF8 | PatternFlags::UCP),
-                );
-                Self {
-                    expression: Cow::Owned(normalized),
-                    flags,
-                }
-            }
+            Dialect::Pcre => Self::pcre(expression, flags, Anchors::Search),
+        }
+    }
+
+    pub(super) fn pcre(expression: &'a str, flags: PatternFlags, anchors: Anchors) -> Self {
+        let (pattern, flags) = strip_control_verbs(expression, flags);
+        let utf8 = flags.intersects(PatternFlags::UTF8 | PatternFlags::UCP);
+        Self {
+            expression: Cow::Owned(normalize_pcre(pattern, anchors, utf8)),
+            flags,
         }
     }
 
