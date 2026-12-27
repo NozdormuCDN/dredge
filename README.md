@@ -53,14 +53,14 @@ flowchart LR
 
 For the full module-to-file architecture index, see [docs/architecture-261206.md](docs/architecture-261206.md).
 
-### Workspace Crates
+### Crate Modules (`dredge-ng`, lib name `dredge`)
 
-| Crate | Path | Safety | Responsibility |
+| Module / Feature | Path | Safety | Responsibility |
 | :--- | :--- | :---: | :--- |
-| **`dredge`** | [`crates/dredge`](crates/dredge) | `#![forbid(unsafe_op_in_unsafe_fn)]` | Core hybrid engine, Rose/HWLM/Automata/SOM/Fuzzy compilers & runtimes, public SDK |
-| **`dredge-simd`** | [`crates/dredge-simd`](crates/dredge-simd) | Runtime-dispatched SIMD | Hardware abstraction layer & byte accelerators (`Vermicelli`, `Shufti`, `Truffle`, `PackedPair`, `Flood`) |
-| **`dredge-syntax`** | [`crates/dredge-syntax`](crates/dredge-syntax) | `#![forbid(unsafe_code)]` | Canonical pattern types, PCRE lexical normalizer, HIR lowering, boolean logical expression parser |
-| **`dredge-chimera`** | [`crates/dredge-chimera`](crates/dredge-chimera) | `#![forbid(unsafe_code)]` | Hybrid capture-group, backreference, and lookaround engine backed by a `dredge` prefilter |
+| **core (`dredge`)** | [`src/`](src) | `#![forbid(unsafe_op_in_unsafe_fn)]` | Core hybrid engine, Rose/HWLM/Automata/SOM/Fuzzy compilers & runtimes, public SDK |
+| **`dredge::simd`** | [`src/simd/`](src/simd) | Runtime-dispatched SIMD | Hardware abstraction layer & byte accelerators (`Vermicelli`, `Shufti`, `Truffle`, `PackedPair`, `Flood`) |
+| **`dredge::syntax`** | [`src/syntax/`](src/syntax) | `#[forbid(unsafe_code)]` | Canonical pattern types, PCRE lexical normalizer, HIR lowering, boolean logical expression parser |
+| **`dredge::chimera`** (`feature = "chimera"`) | [`src/chimera.rs`](src/chimera.rs) | `#[forbid(unsafe_code)]` | Hybrid capture-group, backreference, and lookaround engine backed by a `dredge` prefilter |
 
 ### Quick Start
 
@@ -121,11 +121,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-#### 3. PCRE Capture Groups & Backreferences (`dredge-chimera`)
+#### 3. PCRE Capture Groups & Backreferences (`feature = "chimera"`)
 
 ```rust
 use dredge::PatternFlags;
-use dredge_chimera::{CaptureMode, ChimeraCompiler, ChimeraPattern};
+use dredge::chimera::{CaptureMode, ChimeraCompiler, ChimeraPattern};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let patterns = [
@@ -260,14 +260,14 @@ flowchart LR
 
 完整源码与模块索引请参阅 [docs/architecture-261206.md](docs/architecture-261206.md)。
 
-### Workspace Crate 结构
+### 单包模块结构（`dredge-ng`，lib 名 `dredge`）
 
-| Crate | 目录 | 安全级别 | 职责 |
+| 模块 / Feature | 目录 | 安全级别 | 职责 |
 | :--- | :--- | :---: | :--- |
-| **`dredge`** | [`crates/dredge`](crates/dredge) | `#![forbid(unsafe_op_in_unsafe_fn)]` | 核心混合引擎、Rose / HWLM / 自动机 / SOM / 模糊匹配编译器与运行时、对外 SDK |
-| **`dredge-simd`** | [`crates/dredge-simd`](crates/dredge-simd) | 运行时 SIMD 分发 | 硬件抽象层与字节级 SIMD 加速器（`Vermicelli`、`Shufti`、`Truffle`、`PackedPair`、`Flood`） |
-| **`dredge-syntax`** | [`crates/dredge-syntax`](crates/dredge-syntax) | `#![forbid(unsafe_code)]` | 核心领域类型、PCRE 方言规范化、HIR 降级与布尔逻辑表达式解析 |
-| **`dredge-chimera`** | [`crates/dredge-chimera`](crates/dredge-chimera) | `#![forbid(unsafe_code)]` | 基于 `dredge` 预过滤加速的纯 Rust 捕获组、反向引用与环视引擎 |
+| **核心（`dredge`）** | [`src/`](src) | `#![forbid(unsafe_op_in_unsafe_fn)]` | 核心混合引擎、Rose / HWLM / 自动机 / SOM / 模糊匹配编译器与运行时、对外 SDK |
+| **`dredge::simd`** | [`src/simd/`](src/simd) | 运行时 SIMD 分发 | 硬件抽象层与字节级 SIMD 加速器（`Vermicelli`、`Shufti`、`Truffle`、`PackedPair`、`Flood`） |
+| **`dredge::syntax`** | [`src/syntax/`](src/syntax) | `#[forbid(unsafe_code)]` | 核心领域类型、PCRE 方言规范化、HIR 降级与布尔逻辑表达式解析 |
+| **`dredge::chimera`**（`feature = "chimera"`） | [`src/chimera.rs`](src/chimera.rs) | `#[forbid(unsafe_code)]` | 基于 `dredge` 预过滤加速的纯 Rust 捕获组、反向引用与环视引擎 |
 
 ### 快速上手
 
@@ -328,11 +328,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-#### 3. PCRE 捕获组与反向引用（`dredge-chimera`）
+#### 3. PCRE 捕获组与反向引用（`feature = "chimera"`）
 
 ```rust
 use dredge::PatternFlags;
-use dredge_chimera::{CaptureMode, ChimeraCompiler, ChimeraPattern};
+use dredge::chimera::{CaptureMode, ChimeraCompiler, ChimeraPattern};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let patterns = [

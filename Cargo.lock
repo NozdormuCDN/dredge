@@ -100,25 +100,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "dredge-chimera"
-version = "0.9.2"
-dependencies = [
- "dredge-ng",
- "dredge-syntax",
- "fancy-regex",
- "regex-automata",
- "thiserror",
-]
-
-[[package]]
 name = "dredge-ng"
-version = "0.9.2"
+version = "0.10.0"
 dependencies = [
  "bitflags",
  "bytemuck",
  "crc32fast",
- "dredge-simd",
- "dredge-syntax",
+ "fancy-regex",
  "fixedbitset",
  "indexmap",
  "memchr",
@@ -126,24 +114,6 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "rustc-hash",
- "smallvec",
- "thiserror",
-]
-
-[[package]]
-name = "dredge-simd"
-version = "0.9.2"
-dependencies = [
- "bytemuck",
- "memchr",
-]
-
-[[package]]
-name = "dredge-syntax"
-version = "0.9.2"
-dependencies = [
- "bitflags",
- "regex-syntax",
  "smallvec",
  "thiserror",
  "winnow",
