@@ -1,4 +1,3 @@
-use crate::simd::byte_rank;
 use crate::syntax::hir::Source;
 use crate::{
     Block, Captures, CompileError, Compiler, Database, Dialect, Pattern, PatternFlags, PatternId,
@@ -7,12 +6,8 @@ use crate::{
 use fancy_regex::{
     BytesMode, Regex as FancyRegex, RegexBuilder as FancyRegexBuilder, RuntimeError,
 };
-use regex_automata::{Input, meta, util::iter::Searcher};
-use regex_syntax::{
-    ParserBuilder,
-    ast::ErrorKind,
-    hir::{Look, literal::Extractor},
-};
+use regex_automata::{meta, util::iter::Searcher};
+use regex_syntax::{ParserBuilder, ast::ErrorKind, hir::literal::Extractor};
 use smallvec::SmallVec;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -85,11 +80,6 @@ struct Rule {
     engine: Engine,
 }
 
-struct PrefixByte {
-    offset: usize,
-    byte: u8,
-}
-
 pub struct ChimeraCompiler {
     mode: CaptureMode,
     backtrack_limit: usize,
@@ -118,7 +108,6 @@ impl ChimeraCompiler {
 
         let mut rules = Vec::with_capacity(patterns.len());
         let mut prefixes = Vec::new();
-        let mut single_prefix = None;
         let builder = RegexBuilder::new();
         let mut parser = ParserBuilder::new();
         parser.utf8(false);
@@ -128,25 +117,15 @@ impl ChimeraCompiler {
             let mut prefiltered = false;
             let engine = match source.parse(&parser) {
                 Ok(hir) => {
-                    let re = builder
-                        .compile_hir(&hir)
-                        .map_err(|error| ChimeraError::Compile {
-                            id,
-                            message: error.source().unwrap_or(&error).to_string(),
-                        })?;
                     let mut seq = Extractor::new().extract(&hir);
-                    if patterns.len() == 1 {
-                        if !hir.properties().look_set_prefix().contains(Look::Start)
-                            && let Some(prefix) = seq.longest_common_prefix()
-                        {
-                            single_prefix = prefix
-                                .iter()
-                                .copied()
-                                .enumerate()
-                                .min_by_key(|&(_, byte)| byte_rank(byte, false))
-                                .map(|(offset, byte)| PrefixByte { offset, byte });
-                        }
-                    } else {
+                    let re =
+                        builder
+                            .compile_hir(&hir, &seq)
+                            .map_err(|error| ChimeraError::Compile {
+                                id,
+                                message: error.source().unwrap_or(&error).to_string(),
+                            })?;
+                    if patterns.len() > 1 {
                         seq.optimize_for_prefix_by_preference();
                         if let Some(lits) = seq.literals()
                             && !lits.is_empty()
@@ -220,7 +199,6 @@ impl ChimeraCompiler {
         };
         Ok(ChimeraDatabase {
             mode: self.mode,
-            single_prefix,
             prefilter,
             rules: rules.into(),
         })
@@ -229,7 +207,6 @@ impl ChimeraCompiler {
 
 pub struct ChimeraDatabase {
     mode: CaptureMode,
-    single_prefix: Option<PrefixByte>,
     prefilter: Option<Database<Block>>,
     rules: Arc<[Rule]>,
 }
@@ -394,14 +371,6 @@ impl ChimeraDatabase {
         self.select_candidates(data, scratch)?;
         let pending = &mut scratch.pending;
         pending.clear();
-        let mut start = 0;
-        if let Some(prefix) = &self.single_prefix {
-            let suffix = data.get(prefix.offset..).unwrap_or_default();
-            let Some(candidate) = memchr::memchr(prefix.byte, suffix) else {
-                return Ok(ScanStatus::Completed);
-            };
-            start = candidate;
-        }
         let mut cursors = SmallVec::<[Cursor; 4]>::new();
         for (rule, state) in self.rules.iter().zip(&mut scratch.states) {
             if !state.candidate {
@@ -409,6 +378,10 @@ impl ChimeraDatabase {
             }
             let matches = match &rule.engine {
                 Engine::Regular(re) => {
+                    let input = re.input(data);
+                    if input.is_done() {
+                        continue;
+                    }
                     let (cache, caps) = state
                         .regular
                         .get_or_insert_with(|| {
@@ -420,7 +393,7 @@ impl ChimeraDatabase {
                         .as_mut();
                     Matches::Regular {
                         re: &re.inner,
-                        searcher: Searcher::new(Input::new(data).range(start..)),
+                        searcher: Searcher::new(input),
                         cache,
                         caps: caps.as_mut(),
                     }
