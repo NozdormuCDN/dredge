@@ -1,0 +1,52 @@
+# cargo-deny configuration; run `cargo deny check`.
+# Security baseline: aws-lc-rs is the only cryptography backend; OpenSSL, ring, rsa, and
+# rustls-pemfile are banned. First-party `dredge-ng` is licensed under MITNC-1.0.
+
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+clarify = [
+    { name = "dredge-ng", expression = "LicenseRef-MITNC-1.0", license-files = [{ path = "LICENSE", hash = 0xce66e074 }] },
+]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "LicenseRef-MITNC-1.0",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "openssl", reason = "OpenSSL must not be linked: aws-lc-rs is the only cryptography backend" },
+    { crate = "openssl-sys", reason = "OpenSSL must not be linked: aws-lc-rs is the only cryptography backend" },
+    { crate = "native-tls", reason = "TLS must go through rustls + aws-lc-rs" },
+    { crate = "rsa", reason = "RUSTSEC-2023-0071: Marvin timing side channel; aws-lc-rs provides RSA" },
+    { crate = "ring", reason = "aws-lc-rs is the only cryptography backend; a second implementation is not allowed" },
+    { crate = "rustls-pemfile", reason = "RUSTSEC-2025-0134: unmaintained; use PemObject from rustls-pki-types instead" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
