@@ -100,9 +100,7 @@ impl RegexBuilder {
                 reason: "HIR may match invalid UTF-8",
             });
         }
-        let inner = meta::Regex::builder()
-            .configure(self.config.clone())
-            .build_from_hir(hir)
+        self.compile_hir(hir)
             .map_err(|error| match error.size_limit() {
                 Some(_) => CompileError::ResourceLimit {
                     id: PatternId(0),
@@ -112,8 +110,15 @@ impl RegexBuilder {
                     id: PatternId(0),
                     message: error.source().unwrap_or(&error).to_string(),
                 },
-            })?;
-        Ok(Regex { inner })
+            })
+    }
+
+    pub(crate) fn compile_hir(&self, hir: &Hir) -> Result<Regex, Box<meta::BuildError>> {
+        meta::Regex::builder()
+            .configure(self.config.clone())
+            .build_from_hir(hir)
+            .map(|inner| Regex { inner })
+            .map_err(Box::new)
     }
 
     pub fn build_set<S: AsRef<str>>(

@@ -302,6 +302,10 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                     out.push_str("[^\\x2b\\x3c\\x3d\\x3e\\x7c\\x7e]");
                     i += 6;
                 }
+                b'p' | b'P' if bytes.get(i + 2) == Some(&b'{') => {
+                    out.push_str(&expr[i..i + 3]);
+                    i += 3;
+                }
                 b'Z' => {
                     out.push_str("(?Rm:$)");
                     i += 2;
@@ -368,6 +372,8 @@ pub fn normalize_pcre_escapes_with_mode(expr: &str, multiline: bool, utf8_mode: 
                 | b'g'
                 | b'G'
                 | b'k'
+                | b'K'
+                | b'R'
                 | b'n'
                 | b'o'
                 | b'p'
