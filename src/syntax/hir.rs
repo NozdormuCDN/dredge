@@ -37,16 +37,16 @@ impl<'a> Source<'a> {
         }
     }
 
-    pub fn parse(&self, parser: &ParserBuilder) -> Result<Hir, regex_syntax::Error> {
+    pub fn parse(&self, parser: &ParserBuilder) -> Result<Hir, Box<regex_syntax::Error>> {
         parser
             .clone()
-            .utf8(false)
             .unicode(self.flags.contains(PatternFlags::UCP))
             .case_insensitive(self.flags.contains(PatternFlags::CASELESS))
             .dot_matches_new_line(self.flags.contains(PatternFlags::DOTALL))
             .multi_line(self.flags.contains(PatternFlags::MULTILINE))
             .build()
             .parse(&self.expression)
+            .map_err(Box::new)
     }
 }
 

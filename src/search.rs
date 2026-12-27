@@ -1,0 +1,244 @@
+use crate::syntax::hir::Source;
+use crate::{CompileError, Dialect, PatternFlags, PatternId};
+use indexmap::IndexSet;
+use regex_automata::{MatchKind, PatternID, PatternSet, meta, nfa::thompson::WhichCaptures};
+use regex_syntax::{ParserBuilder, hir::Hir};
+use std::error::Error;
+
+pub use regex_automata::{Anchored, Input, Match, Span, util::captures::Captures};
+
+#[derive(Clone, Debug)]
+pub struct RegexBuilder {
+    dialect: Dialect,
+    flags: PatternFlags,
+    parser: ParserBuilder,
+    config: meta::Config,
+}
+
+impl Default for RegexBuilder {
+    fn default() -> Self {
+        let mut parser = ParserBuilder::new();
+        parser.utf8(false);
+        Self {
+            dialect: Dialect::Rust,
+            flags: PatternFlags::UCP,
+            parser,
+            config: meta::Regex::config().utf8_empty(false),
+        }
+    }
+}
+
+impl RegexBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn dialect(&mut self, dialect: Dialect) -> &mut Self {
+        self.dialect = dialect;
+        self
+    }
+
+    pub fn case_insensitive(&mut self, enabled: bool) -> &mut Self {
+        self.flags.set(PatternFlags::CASELESS, enabled);
+        self
+    }
+
+    pub fn unicode(&mut self, enabled: bool) -> &mut Self {
+        self.flags.set(PatternFlags::UCP, enabled);
+        self
+    }
+
+    pub fn utf8(&mut self, enabled: bool) -> &mut Self {
+        self.parser.utf8(enabled);
+        self.config = self.config.clone().utf8_empty(enabled);
+        self
+    }
+
+    pub fn multi_line(&mut self, enabled: bool) -> &mut Self {
+        self.flags.set(PatternFlags::MULTILINE, enabled);
+        self
+    }
+
+    pub fn dot_matches_new_line(&mut self, enabled: bool) -> &mut Self {
+        self.flags.set(PatternFlags::DOTALL, enabled);
+        self
+    }
+
+    pub fn crlf(&mut self, enabled: bool) -> &mut Self {
+        self.parser.crlf(enabled);
+        self
+    }
+
+    pub fn line_terminator(&mut self, byte: u8) -> &mut Self {
+        self.parser.line_terminator(byte);
+        self.config = self.config.clone().line_terminator(byte);
+        self
+    }
+
+    pub fn size_limit(&mut self, bytes: usize) -> &mut Self {
+        self.config = self.config.clone().nfa_size_limit(Some(bytes));
+        self
+    }
+
+    fn parse(&self, id: PatternId, pattern: &str) -> Result<Hir, CompileError> {
+        Source::new(pattern, self.dialect, self.flags)
+            .parse(&self.parser)
+            .map_err(|error| CompileError::Syntax {
+                id,
+                message: error.to_string(),
+            })
+    }
+
+    pub fn build(&self, pattern: &str) -> Result<Regex, CompileError> {
+        self.build_from_hir(&self.parse(PatternId(0), pattern)?)
+    }
+
+    pub fn build_from_hir(&self, hir: &Hir) -> Result<Regex, CompileError> {
+        if self.config.get_utf8_empty() && !hir.properties().is_utf8() {
+            return Err(CompileError::Unsupported {
+                id: PatternId(0),
+                reason: "HIR may match invalid UTF-8",
+            });
+        }
+        let inner = meta::Regex::builder()
+            .configure(self.config.clone())
+            .build_from_hir(hir)
+            .map_err(|error| match error.size_limit() {
+                Some(_) => CompileError::ResourceLimit {
+                    id: PatternId(0),
+                    reason: "compiled regex exceeds the NFA size limit",
+                },
+                None => CompileError::Syntax {
+                    id: PatternId(0),
+                    message: error.source().unwrap_or(&error).to_string(),
+                },
+            })?;
+        Ok(Regex { inner })
+    }
+
+    pub fn build_set<S: AsRef<str>>(
+        &self,
+        patterns: impl IntoIterator<Item = S>,
+    ) -> Result<RegexSet, CompileError> {
+        self.build_set_with_ids(
+            patterns
+                .into_iter()
+                .enumerate()
+                .map(|(index, pattern)| (PatternId(index as u32), pattern)),
+        )
+    }
+
+    pub fn build_set_with_ids<S: AsRef<str>>(
+        &self,
+        patterns: impl IntoIterator<Item = (PatternId, S)>,
+    ) -> Result<RegexSet, CompileError> {
+        let mut ids = IndexSet::new();
+        let mut hirs = Vec::new();
+        for (id, pattern) in patterns {
+            if !ids.insert(id) {
+                return Err(CompileError::Unsupported {
+                    id,
+                    reason: "duplicate pattern ID in regex set",
+                });
+            }
+            hirs.push(self.parse(id, pattern.as_ref())?);
+        }
+        let config = self
+            .config
+            .clone()
+            .match_kind(MatchKind::All)
+            .which_captures(WhichCaptures::Implicit);
+        let inner = meta::Regex::builder()
+            .configure(config)
+            .build_many_from_hir(&hirs)
+            .map_err(|error| CompileError::SetBuild {
+                message: error.source().unwrap_or(&error).to_string(),
+            })?;
+        Ok(RegexSet {
+            inner,
+            ids: ids.into_iter().collect(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Regex {
+    pub(crate) inner: meta::Regex,
+}
+
+impl Regex {
+    pub fn new(pattern: &str) -> Result<Self, CompileError> {
+        RegexBuilder::new().build(pattern)
+    }
+
+    pub fn is_match<'h>(&self, input: impl Into<Input<'h>>) -> bool {
+        self.inner.is_match(input)
+    }
+
+    pub fn find<'h>(&self, input: impl Into<Input<'h>>) -> Option<Match> {
+        self.inner.find(input)
+    }
+
+    pub fn find_at(&self, data: &[u8], at: usize) -> Option<Match> {
+        if at > data.len() {
+            return None;
+        }
+        self.find(Input::new(data).range(at..))
+    }
+
+    pub fn find_iter<'h>(&self, input: impl Into<Input<'h>>) -> meta::FindMatches<'_, 'h> {
+        self.inner.find_iter(input)
+    }
+
+    pub fn captures<'h>(&self, input: impl Into<Input<'h>>) -> Option<Captures> {
+        let mut caps = self.create_captures();
+        self.captures_read(&mut caps, input).then_some(caps)
+    }
+
+    pub fn captures_at(&self, data: &[u8], at: usize) -> Option<Captures> {
+        if at > data.len() {
+            return None;
+        }
+        self.captures(Input::new(data).range(at..))
+    }
+
+    pub fn create_captures(&self) -> Captures {
+        self.inner.create_captures()
+    }
+
+    pub fn captures_read<'h>(&self, caps: &mut Captures, input: impl Into<Input<'h>>) -> bool {
+        self.inner.captures(input, caps);
+        caps.is_match()
+    }
+
+    pub fn captures_iter<'h>(&self, input: impl Into<Input<'h>>) -> meta::CapturesMatches<'_, 'h> {
+        self.inner.captures_iter(input)
+    }
+
+    pub fn capture_names(&self) -> impl Iterator<Item = Option<&str>> {
+        self.inner.group_info().pattern_names(PatternID::ZERO)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RegexSet {
+    inner: meta::Regex,
+    ids: Box<[PatternId]>,
+}
+
+impl RegexSet {
+    pub fn new<S: AsRef<str>>(patterns: impl IntoIterator<Item = S>) -> Result<Self, CompileError> {
+        RegexBuilder::new().build_set(patterns)
+    }
+
+    pub fn is_match<'h>(&self, input: impl Into<Input<'h>>) -> bool {
+        self.inner.is_match(input)
+    }
+
+    pub fn matches<'h>(&self, input: impl Into<Input<'h>>) -> Vec<PatternId> {
+        let mut matches = PatternSet::new(self.ids.len());
+        self.inner
+            .which_overlapping_matches(&input.into(), &mut matches);
+        matches.iter().map(|id| self.ids[id.as_usize()]).collect()
+    }
+}

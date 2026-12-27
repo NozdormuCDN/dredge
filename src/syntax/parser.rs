@@ -630,7 +630,8 @@ pub fn parse_regex_pattern(
     let ucp = effective_flags.contains(PatternFlags::UCP);
     let utf8 = effective_flags.contains(PatternFlags::UTF8) || ucp;
     let prefilter = effective_flags.contains(PatternFlags::PREFILTER);
-    let parser = ParserBuilder::new();
+    let mut parser = ParserBuilder::new();
+    parser.utf8(false);
     let raw_hir = source
         .parse(&parser)
         .map_err(|e| SyntaxParseError::Regex(e.to_string()))?;
