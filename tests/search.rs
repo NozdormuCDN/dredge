@@ -167,6 +167,27 @@ fn reusable_slots_clear_on_miss_and_utf8_boundaries_are_explicit() {
 }
 
 #[test]
+fn set_storage_reuses_slots_across_misses_and_different_rule_counts() {
+    let small = RegexSet::new(["x"]).unwrap();
+    let large = RegexBuilder::new()
+        .build_set_with_ids([
+            (PatternId(31), "abc"),
+            (PatternId(10), "abcd"),
+            (PatternId(14), "bc"),
+        ])
+        .unwrap();
+    let mut slots = small.create_matches();
+    assert_eq!(small.matches_read(&mut slots, b"x"), [PatternId(0)]);
+    let expected = large.matches(b"abcd");
+    let ptr = large.matches_read(&mut slots, b"abcd").as_ptr();
+    assert!(large.matches_read(&mut slots, b"miss").is_empty());
+    assert_eq!(small.matches_read(&mut slots, b"x"), [PatternId(0)]);
+    let hits = large.matches_read(&mut slots, b"abcd");
+    assert_eq!(hits, expected);
+    assert_eq!(hits.as_ptr(), ptr);
+}
+
+#[test]
 fn all_matching_patterns_preserve_external_ids_and_order() {
     let empty = RegexSet::new([] as [&str; 0]).unwrap();
     assert!(!empty.is_match(b""));

@@ -246,6 +246,42 @@ fn end_before_final_newline_is_distinct_from_multiline() {
 }
 
 #[test]
+fn sparse_candidates_keep_declaration_order_and_reset_after_termination() {
+    let expressions: Vec<_> = (0..260).map(|i| format!("field{i:03}=(foo)")).collect();
+    let mut patterns: Vec<_> = expressions
+        .iter()
+        .enumerate()
+        .map(|(i, expr)| ChimeraPattern::new(i as u32, expr, PatternFlags::empty()))
+        .collect();
+    patterns[63] = ChimeraPattern::new(490, "(field259=foo|field123=foo)", PatternFlags::empty());
+    patterns[128] = ChimeraPattern::new(320, "(?=field259)field259=foo", PatternFlags::empty());
+    let db = ChimeraCompiler::new(CaptureMode::Groups)
+        .compile(&patterns)
+        .unwrap();
+    let mut scratch = db.alloc_scratch();
+    let status = db
+        .scan(b"field259=foo", &mut scratch, |event| {
+            assert_eq!(event.id, PatternId(490));
+            ScanControl::Terminate
+        })
+        .unwrap();
+    assert_eq!(status, ScanStatus::Terminated);
+    db.scan(b"miss", &mut scratch, |_| panic!("stale event"))
+        .unwrap();
+    let mut hits = Vec::new();
+    db.scan(
+        b"field259=foo field123=foo field259=foo",
+        &mut scratch,
+        |event| {
+            hits.push(event.id.0);
+            ScanControl::Continue
+        },
+    )
+    .unwrap();
+    assert_eq!(hits, [490, 320, 259, 490, 123, 490, 320, 259]);
+}
+
+#[test]
 fn scratch_belongs_to_its_database() {
     let compiler = ChimeraCompiler::new(CaptureMode::Groups);
     let pattern = ChimeraPattern::new(19, r"(ok)", PatternFlags::empty());
