@@ -70,11 +70,11 @@ See the [search and scan contracts](docs/search-261227.md) and the [native archi
 
 ### Quick Start
 
-Build the standalone search preview with the optional `cli` feature. [Usage and ripgrep compatibility](docs/cli-261227.md)
+Install the standalone search preview from crates.io with the optional `cli` feature. [Build from source and check ripgrep compatibility](docs/cli-261227.md)
 
 ```sh
-cargo build --release --locked --features cli --bin dredge
-target/release/dredge -n '^pub struct Regex' src/search.rs
+cargo install dredge-ng --locked --features cli
+printf 'status=200\nstatus=503\n' | dredge 'status=5[0-9]{2}'
 ```
 
 #### 1. Multi-Pattern Block Scanning & Zero-Copy Serialization
