@@ -9,17 +9,25 @@ pub mod api;
 #[cfg(feature = "chimera")]
 #[forbid(unsafe_code)]
 pub mod chimera;
+#[forbid(unsafe_code)]
+pub mod chain;
 pub mod common;
 pub mod compile;
 pub mod entropy;
 pub mod lit;
+#[forbid(unsafe_code)]
+pub mod morpheme;
 pub mod nfa;
 pub mod rose;
 #[cfg(feature = "search")]
 #[forbid(unsafe_code)]
 pub mod search;
+#[forbid(unsafe_code)]
+pub mod segment;
 pub mod simd;
 pub mod som;
+#[forbid(unsafe_code)]
+pub mod stats;
 #[forbid(unsafe_code)]
 pub mod syntax;
 
